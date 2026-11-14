@@ -95,7 +95,7 @@ func addon_start(a) -> void:
 	_values["cliff_height"] = s.add("cliff_height", "number", 2.2, "Cliff height", {"min": 0.0, "max": 8.0, "step": 0.5, "unit": "tiles",
 		"section": "Cliffs", "note": "How much higher the ground is on a cliff's high side. 0: cliffs on the hills as they are."})
 	_values["level_buildings"] = s.add("level_buildings", "bool", true, "Level the ground under buildings", {"section": "Terrain",
-		"note": "Flattens the hills under every building of 2 x 2 tiles or more, blending back into them around it. Belts, rails and pipes follow the ground."})
+		"note": "Flattens the hills under every building, belts, rails and pipes included, blending back into them around it."})
 	s.changed.connect(_on_setting)
 	api.game_started.connect(_reset)
 	api.game_ended.connect(_reset)

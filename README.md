@@ -33,7 +33,7 @@ On its page of the Add-ons menu:
 | Hill size | 160 tiles | How wide a hill is; wider is gentler |
 | Small bumps | 0.35 | Little rises and dips on top |
 | Flat ground by water | 24 tiles | How far from water the ground slopes down to the water's level |
-| Level the ground under buildings | on | Flattens the hills under every building of 2 x 2 tiles or more, blending back over 4 tiles; belts, rails and pipes follow the ground |
+| Level the ground under buildings | on | Flattens the hills under every building, belts, rails and pipes included, blending back over 4 tiles |
 | Cliff height | 2.2 tiles | How much higher a cliff's high side is (0: cliffs just sit on the hills) |
 
 ## How it works
