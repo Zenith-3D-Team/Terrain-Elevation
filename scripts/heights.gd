@@ -23,6 +23,12 @@ extends RefCounted
 ##
 ## The image has two channels: red the ground's height, green the same without the cliffs'
 ## terraces, which Zenith lifts the cliff models by so the rock sits on the low ground.
+##
+## Each stage's result is kept (`layers`, which main.gd hands from one field to the next) with
+## what it was worked out from, and a stage whose inputs are as they were isn't worked out again:
+## a building placed only levels the pads again (tens of milliseconds where the whole field takes
+## 0.6-0.8 s), new water only redoes the shores, and only moving the grid or a hills setting redoes
+## the noise. The result is the same as working everything out afresh.
 
 const SIZE := 768
 const STEP := 2.0  # tiles a texel: 1,536 tiles of map; fine enough for a cliff's step to stay sharp
@@ -55,32 +61,91 @@ var wet_chunks := {}
 var cliffs: Array = []
 ## Buildings the ground is levelled under: [[Vector2 position, Vector2 half size], ...]
 var pads: Array = []
+## What the cliffs and the water are, whatever their order (main.gd's signatures): a layer is
+## worked out again when its own changed.
+var cliffs_sig := PackedInt64Array()
+var wet_sig := PackedInt64Array()
+## The last field's layers (null: none yet). Owned by this job while it runs.
+var layers: Layers
 
 # Out:
 var image: Image
 var millis := 0
+## The lowest and highest height in the field (0 included): pads only even out heights already
+## there, so the layers' range holds for every field made from them.
+var lift := Vector2.ZERO
+## The stages worked out for this field ("hills", "cliffs", "water", "ground", "buildings").
+var redone := PackedStringArray()
+
+
+## A field's stages, kept with what each was worked out from.
+class Layers:
+	extends RefCounted
+	var hills_key: Array = []
+	var hills := PackedFloat32Array()  # the noise
+	var cliffs_key: Array = []
+	var raise := PackedFloat32Array()  # the cliffs' terraces (zeros without cliffs)
+	var water_key: Array = []
+	var water := PackedFloat32Array()  # texels to the nearest water (empty: none in the grid)
+	var base_key: Array = []
+	var ground := PackedFloat32Array()  # the hills after the shores and edges (green, before the pads)
+	var full := PackedFloat32Array()  # ground + raise (red, before the pads)
+	var lift := Vector2.ZERO  # lowest and highest of ground and full
 
 
 func run() -> void:
 	var t0 := Time.get_ticks_msec()
 	var n := SIZE * SIZE
-	var h := PackedFloat32Array()
-	h.resize(n)
-	var r := PackedFloat32Array()  # the cliffs' terraces
-	r.resize(n)
-	_hills(h)
-	if cliff_height > 0.0 and not cliffs.is_empty():
-		_cliffs(r)
-	if shore > 0.0 and not wet_chunks.is_empty():
-		_shores(h, r)
-	_edges(h, r)
-	var full := PackedFloat32Array()
-	full.resize(n)
-	for idx in n:
-		full[idx] = h[idx] + r[idx]
+	if layers == null:
+		layers = Layers.new()
+	var l := layers
+	var hills_key := [origin, noise_seed, height, hill_size, detail]
+	if l.hills_key != hills_key or l.hills.size() != n:
+		l.hills = PackedFloat32Array()
+		l.hills.resize(n)
+		_hills(l.hills)
+		l.hills_key = hills_key
+		redone.append("hills")
+	var with_cliffs := cliff_height > 0.0 and not cliffs.is_empty()
+	var cliffs_key := [origin, cliff_height, cliffs_sig] if with_cliffs else []
+	if l.cliffs_key != cliffs_key or l.raise.size() != n:
+		l.raise = PackedFloat32Array()
+		l.raise.resize(n)
+		if with_cliffs:
+			_cliffs(l.raise)
+			redone.append("cliffs")
+		l.cliffs_key = cliffs_key
+	var with_water := shore > 0.0 and not wet_chunks.is_empty()
+	var water_key := [origin, wet_sig] if with_water else []
+	if with_water and l.water_key != water_key:
+		l.water = _water_distance()
+		l.water_key = water_key
+		redone.append("water")
+	var base_key := [hills_key, cliffs_key, water_key, shore if with_water else 0.0]
+	if l.base_key != base_key or l.full.size() != n:
+		var h := l.hills.duplicate()
+		var r := l.raise.duplicate()
+		if with_water and not l.water.is_empty():
+			_apply_shores(h, r, l.water)
+		_edges(h, r)
+		var sum := PackedFloat32Array()
+		sum.resize(n)
+		for idx in n:
+			sum[idx] = h[idx] + r[idx]
+		l.ground = h
+		l.full = sum
+		l.lift = _range_of(h, sum)
+		l.base_key = base_key
+		redone.append("ground")
+	var full := l.full
+	var h := l.ground
 	if not pads.is_empty():
+		full = full.duplicate()
+		h = h.duplicate()
 		_pads(full)
 		_pads(h)
+		redone.append("buildings")
+	lift = l.lift
 	var rg := PackedFloat32Array()
 	rg.resize(n * 2)
 	for idx in n:
@@ -294,9 +359,8 @@ func _box_blur(src: PackedFloat32Array, r: int) -> PackedFloat32Array:
 	return out
 
 
-## Distance to water in texels (a two-pass chamfer over the grid), then everything eased down to
-## 0 within `shore` tiles of it.
-func _shores(h: PackedFloat32Array, r: PackedFloat32Array) -> void:
+## Distance to water in texels (a two-pass chamfer over the grid); empty when no water lies in it.
+func _water_distance() -> PackedFloat32Array:
 	var far := 1.0e9
 	var d := PackedFloat32Array()
 	d.resize(SIZE * SIZE)
@@ -316,7 +380,7 @@ func _shores(h: PackedFloat32Array, r: PackedFloat32Array) -> void:
 				d[j * SIZE + i] = 0.0
 				any = true
 	if not any:
-		return
+		return PackedFloat32Array()
 	const A := 1.0
 	const B := 1.4142
 	for j in SIZE:
@@ -345,6 +409,11 @@ func _shores(h: PackedFloat32Array, r: PackedFloat32Array) -> void:
 				if i > 0:
 					v = minf(v, d[idx + SIZE - 1] + B)
 			d[idx] = v
+	return d
+
+
+## Everything eased down to 0 within `shore` tiles of the water (`d`: _water_distance).
+func _apply_shores(h: PackedFloat32Array, r: PackedFloat32Array, d: PackedFloat32Array) -> void:
 	# A water texel's centre may be on land a tile or two from the water: start the slope a texel
 	# out so the bank meets the water at 0.
 	for idx in d.size():
@@ -352,6 +421,23 @@ func _shores(h: PackedFloat32Array, r: PackedFloat32Array) -> void:
 		var k := smoothstep(0.0, shore, tiles)
 		h[idx] *= k
 		r[idx] *= k
+
+
+## Lowest and highest of two layers, 0 included (as Zenith measures a field).
+static func _range_of(a: PackedFloat32Array, b: PackedFloat32Array) -> Vector2:
+	var lo := 0.0
+	var hi := 0.0
+	for v in a:
+		if v < lo:
+			lo = v
+		elif v > hi:
+			hi = v
+	for v in b:
+		if v < lo:
+			lo = v
+		elif v > hi:
+			hi = v
+	return Vector2(lo, hi)
 
 
 func _edges(h: PackedFloat32Array, r: PackedFloat32Array) -> void:

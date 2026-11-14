@@ -11,7 +11,7 @@ follow the hills.
 
 Needs Zenith with add-on API 1.2 (`api.terrain`); levelling under buildings and reading late-loading cliffs need its `buildings_in_chunk` and `take_changed_chunks`.
 
-**Early and untried.** This first version hasn't been run yet. Expect rough edges (see below).
+**Early.** Expect rough edges (see below).
 
 ## Installing
 
@@ -38,10 +38,15 @@ On its page of the Add-ons menu:
 
 ## How it works
 
-`main.gd` reads, a few chunks a frame, where the client's loaded chunks have water and cliffs
-(`api.terrain.chunk_kinds`, `api.terrain.cliffs_in_chunk`). When that or a setting changes, or
-the camera moves far, `scripts/heights.gd` works out a new height field on a worker thread: a
-grid of 768 x 768 heights, 2 tiles apart, round the camera's focus (1,536 tiles across):
+`main.gd` reads where the client's loaded chunks have water, cliffs and buildings
+(`api.terrain.chunk_kinds`, `cliffs_in_chunk`, `buildings_in_chunk`), a few chunks a frame within
+a millisecond of the main thread, and reads a chunk again when Zenith says its buildings changed.
+A chunk counts as changed only when what it holds changed, whatever order Zenith lists it in, and
+only inside the field's square. When that or a setting changes, or the camera moves far, and things
+have been quiet for 0.8 s (at most 8 s, and at least 3 s after the last field),
+`scripts/heights.gd` works out a new height field on a worker thread: a grid of 768 x 768 heights,
+2 tiles apart, round the camera's focus (1,536 tiles across). The grid keeps its place until the
+camera is 256 tiles from its middle:
 
 - **Hills:** fractal noise over the map, seeded by the save and planet, so a spot always has the
   same height.
@@ -54,8 +59,14 @@ grid of 768 x 768 heights, 2 tiles apart, round the camera's focus (1,536 tiles 
 - **Blown-up cliffs:** where a cliff is gone the step opens into a slope about 10 tiles wide.
 - **Edges:** the grid fades to flat at its border.
 
-It hands the grid to Zenith with `api.terrain.set_heights`, and Zenith's shaders lift every
-vertex by it.
+Each of those stages is kept with what it was worked out from, and only the stages a change
+touches are worked out again: a building placed only levels the pads again (about 40 ms of a worker
+thread instead of 0.6-0.8 s), new water redoes the shores (about 0.3 s), a changed cliff the
+terraces (about 0.5 s). The field is the same, to the bit, as one worked out afresh.
+
+It hands the grid to Zenith with `api.terrain.set_heights`, with its lowest and highest height (the
+image's `lift_range`, which a newer Zenith takes instead of measuring every texel again), and
+Zenith's shaders lift every vertex by it.
 
 ## Known gaps
 
@@ -65,6 +76,25 @@ vertex by it.
 - Some things Zenith draws on the CPU still sit at the old height: the character's lights,
   health bars, selection boxes, Alt-mode's screen icons, lamps' lights.
 - Off on space platforms.
+
+## Changes
+
+- **0.1.5:** much less work. 0.1.4 worked out the whole field again (0.6-0.8 s on a worker thread)
+  every few seconds for as long as Zenith ran: whenever Zenith drew a chunk again (a building placed
+  or turned nearby, the bridge resending a chunk) its records came back in another order, which
+  counted as a change. Now only a real change in the field's square makes a new field, changes close
+  together make one, the field keeps its place while the camera stays near its middle, and only the
+  stages a change touches are worked out again. Reading chunks keeps to about a millisecond of the
+  main thread a frame, and a long view distance no longer drops and re-reads loaded chunks. Each
+  field carries its height range, so a newer Zenith doesn't measure it again. A chunk whose water
+  was all filled in loses its shore. The hills look the same.
+- **0.1.4:** the ground levelled under buildings, blown-up cliffs open into slopes, cliffs read
+  again when they load late.
+- **0.1.3:** cliffs: the high ground stays level right up into the rock, the step under it.
+- **0.1.2:** cliffs: one smooth terrace edge from a blend of the cliffs round each spot, the rock on
+  the low ground.
+- **0.1.1:** cliffs as terraces on a 2-tile grid.
+- **0.1.0:** hills, shores and cliff steps for Zenith (add-on API 1.2).
 
 ## Licence
 

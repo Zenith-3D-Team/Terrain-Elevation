@@ -5,40 +5,72 @@ extends Node
 ## and the items on them, ghosts, wires, icons and effects, and the mouse and camera follow.
 ##
 ## This script gathers what the heights depend on from the client's world, a few chunks a frame
-## (each chunk's water and its cliffs, kept once read), and when that or the settings change it
-## has scripts/heights.gd work out a new field on a worker thread and hands it to Zenith.
+## (each chunk's water, cliffs and buildings, kept once read), and when that or the settings change
+## it has scripts/heights.gd work out a new field on a worker thread and hands it to Zenith.
+##
+## Zenith draws a chunk again for many reasons (a building placed or turned next to it, the bridge
+## sending it again to heal losses, a model finishing loading) and keeps its records in the order
+## they last came, so a chunk read again often lists the same cliffs and buildings in another
+## order: taken for a change, that made a whole new field (0.6-0.8 s on a worker) every few seconds
+## for as long as Zenith ran. So a chunk counts as changed only when what it holds changed (a
+## signature that ignores the order), and only inside the field's square; changes close together
+## make one field, the field keeps its place until the focus moves far, and only the stages a
+## change touches are worked out again (heights.gd's layers).
 
 const Heights := preload("scripts/heights.gd")
 
-## Chunks read from the world a frame (each is a 32 x 32 loop on the main thread).
+## Main-thread time a frame for reading chunks (µs): reading stops past it (one chunk at least),
+## so the add-on never takes much of Zenith's frame from its own work (belts first).
+const READ_USEC := 1000
+## Chunks read a frame at most (each is a 32 x 32 loop and a walk over its records).
 const CHUNKS_PER_FRAME := 6
-## Seconds between looking for chunks that arrived or went.
+## Chunks looked at a frame when looking for new ones (a long view distance loads thousands).
+const SCAN_PER_FRAME := 1500
+## Seconds between looking for chunks that arrived or changed.
 const SCAN_EVERY := 0.5
 ## A new field once the focus is this far (tiles) from the middle of the one shown.
 const RECENTRE := 256.0
-## Seconds a change waits before a new field is worked out (so a burst of chunks makes one).
+## Seconds without a change before a new field is worked out (so a burst of chunks makes one).
 const SETTLE := 0.8
-## Chunks kept read (water and cliffs) at most; the farthest from the focus go first.
+## While changes keep coming (walking into new ground), a field after this many seconds anyway.
+const MAX_WAIT := 8.0
+## Seconds at least from one field to the next: building a row of machines makes one or two, not
+## one per building.
+const MIN_GAP := 3.0
+## Chunks kept read at most; past it the farthest of those no longer loaded go first.
 const KEEP_CHUNKS := 6000
+## The signature of nothing (_sig of an empty list).
+const NO_SIG := [0, 0, 0]
 
 var api
 
-var _on := true
 var _values := {}
 var _planet := ""
 var _seed := 0
 
-var _read := {}  # Vector2i -> true: chunks whose water and cliffs were read
+var _read := {}  # Vector2i -> true: chunks whose water, cliffs and buildings were read
 var _wet := {}  # Vector2i -> PackedByteArray: chunks with water or void
 var _cliffs := {}  # Vector2i -> [[Vector2 position, Vector2 high side], ...]
 var _pads := {}  # Vector2i -> [[Vector2 position, Vector2 half size], ...]: buildings levelled under
-var _queue: Array = []  # chunks to read
+var _wet_sigs := {}  # Vector2i -> signature (_sig) of the same, kept beside each
+var _cliff_sigs := {}
+var _pad_sigs := {}
+var _queue: Array = []  # chunks to read, from _queue_at on
+var _queue_at := 0
 var _queued := {}  # the same, to look up
 var _scan := 0.0
+var _scan_list: Array = []  # the chunks loaded when the scan began, looked at from _scan_at on
+var _scan_at := 0
+var _scan_rings := {}  # ring round the focus -> chunks found by the scan to read
+var _loaded := {}  # Vector2i -> true: the chunks the last full scan found loaded
 
 var _dirty := true
 var _quiet := 0.0  # seconds since the last change
+var _waited := 0.0  # seconds since the field first needed redrawing
+var _since := MIN_GAP  # seconds since the last field was started
 var _centre := Vector2.INF  # the middle of the field shown
+var _origin := Vector2.ZERO  # and its first texel's corner
+var _layers: Heights.Layers  # the last field's stages, for the next (heights.gd)
 var _job: Heights
 var _task := -1
 
@@ -85,19 +117,40 @@ func _on_setting(id: String, value) -> void:
 
 
 func _reset() -> void:
+	_forget_all()
+	_planet = ""
+
+
+## Everything read and worked out goes (a new game, another planet).
+func _forget_all() -> void:
 	_wait_job()
 	_read.clear()
 	_wet.clear()
 	_cliffs.clear()
 	_pads.clear()
+	_wet_sigs.clear()
+	_cliff_sigs.clear()
+	_pad_sigs.clear()
 	_queue.clear()
+	_queue_at = 0
 	_queued.clear()
+	_scan_list = []
+	_scan_at = 0
+	_scan_rings.clear()
+	_loaded.clear()
+	_layers = null
 	_centre = Vector2.INF
-	_planet = ""
+	_since = MIN_GAP
 	_changed()
 
 
-func _changed() -> void:
+## Something the hills depend on changed: in chunk `c` (only counted inside the field's square,
+## where it shows), or a setting (no chunk).
+func _changed(c = null) -> void:
+	if c != null and _centre != Vector2.INF and not _area(_origin).has_point(Vector2(c) * 32.0):
+		return  # outside the field: read in by the field that reaches it
+	if not _dirty:
+		_waited = 0.0
 	_dirty = true
 	_quiet = 0.0
 
@@ -112,71 +165,123 @@ func _process(delta: float) -> void:
 	var planet := str(api.world.planet())
 	if planet != _planet:
 		# Another planet: its own ground, its own hills.
-		_wait_job()
-		_read.clear()
-		_wet.clear()
-		_cliffs.clear()
-		_pads.clear()
-		_queue.clear()
-		_queued.clear()
+		_forget_all()
 		_planet = planet
 		_seed = hash(str(api.storage.save_key()) + "/" + planet) & 0x7fffffff
-		_centre = Vector2.INF
-		_changed()
 	_scan -= delta
-	if _scan <= 0.0:
+	if _scan <= 0.0 and _scan_at >= _scan_list.size():
 		_scan = SCAN_EVERY
-		_look_for_chunks()
+		_begin_scan()
+	_scan_some()
 	_read_some()
 	_quiet += delta
+	_since += delta
 	var focus: Vector2 = api.world.focus()
 	if _centre == Vector2.INF or focus.distance_to(_centre) > RECENTRE:
-		if _centre == Vector2.INF:
-			_quiet = SETTLE  # the first field at once
+		if not _dirty:
+			_waited = 0.0
 		_dirty = true
-	if _dirty and _job == null and _quiet >= SETTLE:
+	if _dirty:
+		_waited += delta
+	if not _dirty or _job != null:
+		return
+	# The chunks found are read first (they would change it again at once), then a quiet moment,
+	# and not sooner than MIN_GAP after the last; MAX_WAIT while the changes keep coming.
+	var settled := _queue_at >= _queue.size() and _quiet >= SETTLE
+	if (settled or _waited >= MAX_WAIT) and (_since >= MIN_GAP or _centre == Vector2.INF):
 		_start_job(focus)
 
 
-## New chunks into the queue (nearest the focus first); chunks far beyond what is kept dropped.
-func _look_for_chunks() -> void:
-	var focus: Vector2 = api.world.focus()
-	var fresh: Array = []
-	for c in api.world.chunks():
-		if not _read.has(c) and not _queued.has(c):
-			fresh.append(c)
-			_queued[c] = true
-	# Chunks whose buildings came or changed after they were read: their cliffs again.
-	if api.terrain.has_method("take_changed_chunks"):
-		for c in api.terrain.take_changed_chunks():
-			if _read.has(c) and not _queued.has(c):
-				_read.erase(c)
-				fresh.append(c)
-				_queued[c] = true
-	if not fresh.is_empty():
-		fresh.sort_custom(func(a, b): return _chunk_distance(a, focus) < _chunk_distance(b, focus))
-		_queue.append_array(fresh)
-	if _read.size() > KEEP_CHUNKS:
-		var keys: Array = _read.keys()
-		keys.sort_custom(func(a, b): return _chunk_distance(a, focus) > _chunk_distance(b, focus))
-		for i in _read.size() - KEEP_CHUNKS:
-			var c: Vector2i = keys[i]
+## A scan starts: the chunks loaded now, looked at a slice a frame (_scan_some), and the chunks
+## Zenith drew again since the last scan, read again.
+func _begin_scan() -> void:
+	_scan_list = api.world.chunks()
+	_scan_at = 0
+	_scan_rings.clear()
+	if not api.terrain.has_method("take_changed_chunks"):
+		return
+	var focus := _focus_chunk()
+	for c in api.terrain.take_changed_chunks():
+		if _read.has(c) and not _queued.has(c):
 			_read.erase(c)
-			_wet.erase(c)
-			_cliffs.erase(c)
-			_pads.erase(c)
+			_ring_add(c, focus)
 
 
-static func _chunk_distance(c: Vector2i, focus: Vector2) -> float:
-	return (Vector2(c) * 32.0 + Vector2(16.0, 16.0)).distance_squared_to(focus)
+func _focus_chunk() -> Vector2i:
+	var f: Vector2 = api.world.focus()
+	return Vector2i(floori(f.x / 32.0), floori(f.y / 32.0))
 
 
-## A few queued chunks read: their water (kept only if they have any) and their cliffs. A chunk
-## with neither changes nothing (unread chunks count as dry land with no cliffs).
+## A chunk to read, in its ring round the focus (nearest read first).
+func _ring_add(c: Vector2i, focus: Vector2i) -> void:
+	_queued[c] = true
+	var ring := maxi(absi(c.x - focus.x), absi(c.y - focus.y))
+	var list: Array = _scan_rings.get(ring, [])
+	if list.is_empty():
+		_scan_rings[ring] = list
+	list.append(c)
+
+
+## Looks at SCAN_PER_FRAME of the scan's chunks for ones not read yet; at the scan's end they go
+## into the queue, nearest first, and if too many are kept those no longer loaded go.
+func _scan_some() -> void:
+	if _scan_at >= _scan_list.size() and _scan_rings.is_empty():
+		return
+	var focus := _focus_chunk()
+	var end := mini(_scan_at + SCAN_PER_FRAME, _scan_list.size())
+	for i in range(_scan_at, end):
+		var c: Vector2i = _scan_list[i]
+		if not _read.has(c) and not _queued.has(c):
+			_ring_add(c, focus)
+	_scan_at = end
+	if _scan_at < _scan_list.size():
+		return
+	if _queue_at > 0:
+		_queue = _queue.slice(_queue_at)
+		_queue_at = 0
+	var rings: Array = _scan_rings.keys()
+	rings.sort()
+	for ring in rings:
+		_queue.append_array(_scan_rings[ring])
+	_scan_rings.clear()
+	_loaded.clear()
+	for c in _scan_list:
+		_loaded[c] = true
+	_scan_list = []
+	_scan_at = 0
+	if _read.size() > KEEP_CHUNKS:
+		_drop_far(focus)
+
+
+## Too many chunks kept: the farthest of those no longer loaded go (a loaded one would only be read
+## again at once).
+func _drop_far(focus: Vector2i) -> void:
+	var gone: Array = []
+	for c in _read:
+		if not _loaded.has(c):
+			gone.append(c)
+	var f := Vector2(focus)
+	gone.sort_custom(func(a, b): return Vector2(a).distance_squared_to(f) > Vector2(b).distance_squared_to(f))
+	for i in mini(_read.size() - KEEP_CHUNKS, gone.size()):
+		var c: Vector2i = gone[i]
+		_read.erase(c)
+		if _wet.has(c) or _cliffs.has(c) or _pads.has(c):
+			_changed(c)
+		for d in [_wet, _cliffs, _pads, _wet_sigs, _cliff_sigs, _pad_sigs]:
+			d.erase(c)
+
+
+## Queued chunks read, nearest first, while the frame's READ_USEC lasts: their water (kept only if
+## they have any), their cliffs and their buildings. A chunk with none changes nothing (unread
+## chunks count as dry land with no cliffs or buildings).
 func _read_some() -> void:
+	var t0 := Time.get_ticks_usec()
 	var n := 0
-	while n < CHUNKS_PER_FRAME and not _queue.is_empty():
-		var c: Vector2i = _queue.pop_front()
+	while n < CHUNKS_PER_FRAME and _queue_at < _queue.size():
+		if n > 0 and Time.get_ticks_usec() - t0 > READ_USEC:
+			break
+		var c: Vector2i = _queue[_queue_at]
+		_queue_at += 1
 		_queued.erase(c)
 		n += 1
 		var kinds: PackedByteArray = api.terrain.chunk_kinds(c)
@@ -184,30 +289,55 @@ func _read_some() -> void:
 			continue  # not loaded (yet): looked for again by the next scan
 		_read[c] = true
 		if kinds.has(1) or kinds.has(2):
-			if not _wet.has(c) or _wet[c] != kinds:
-				_wet[c] = kinds
-				_changed()
+			var h := hash([c, kinds])
+			_keep(_wet, _wet_sigs, c, kinds, [1, h, h])
+		else:
+			_keep(_wet, _wet_sigs, c, PackedByteArray(), NO_SIG)
 		var found: Array = []
 		for cl in api.terrain.cliffs_in_chunk(c):
 			var up := _high_side(str(cl["orientation"]))
 			if up != Vector2.ZERO:
 				found.append([cl["position"], up])
-		# Only a change in the cliffs makes new hills (a chunk read again as buildings change).
+		_keep(_cliffs, _cliff_sigs, c, found, _sig(found))
 		if api.terrain.has_method("buildings_in_chunk"):
 			var pads: Array = api.terrain.buildings_in_chunk(c)
-			if pads != _pads.get(c, []):
-				if pads.is_empty():
-					_pads.erase(c)
-				else:
-					_pads[c] = pads
-				_changed()
-		var before: Array = _cliffs.get(c, [])
-		if found != before:
-			if found.is_empty():
-				_cliffs.erase(c)
-			else:
-				_cliffs[c] = found
-			_changed()
+			_keep(_pads, _pad_sigs, c, pads, _sig(pads))
+	if _queue_at >= _queue.size():
+		_queue.clear()
+		_queue_at = 0
+
+
+## What a chunk holds of one kind, kept when it changed: a change is a different signature (the
+## same items in another order are no change, and keep the order first read, so the field made
+## from them stays the same to the last bit).
+func _keep(lists: Dictionary, sigs: Dictionary, c: Vector2i, value, sig: Array) -> void:
+	if sig == sigs.get(c, NO_SIG):
+		return
+	if sig == NO_SIG:
+		lists.erase(c)
+		sigs.erase(c)
+	else:
+		lists[c] = value
+		sigs[c] = sig
+	_changed(c)
+
+
+## A list's signature, whatever its order: its length, the sum and the xor of its items' hashes.
+static func _sig(list: Array) -> Array:
+	var sum := 0
+	var mix := 0
+	for item in list:
+		var h := hash(item)
+		sum += h
+		mix ^= h
+	return [list.size(), sum, mix]
+
+
+## Signatures of several chunks together, again whatever their order.
+static func _add_sig(to: Array, sig: Array) -> void:
+	to[0] += int(sig[0])
+	to[1] += int(sig[1])
+	to[2] = int(to[2]) ^ int(sig[2])
 
 
 ## Which way the high ground is from a cliff, from Factorio's orientation: the cliff runs from
@@ -234,32 +364,68 @@ static func _edge(name: String) -> Vector2:
 	return Vector2.ZERO
 
 
+## The chunks a field with its first corner at `origin` reads from (their north-west corners).
+static func _area(origin: Vector2) -> Rect2:
+	var span := Heights.SIZE * Heights.STEP
+	return Rect2(origin - Vector2(64.0, 64.0), Vector2(span + 128.0, span + 128.0))
+
+
 func _start_job(focus: Vector2) -> void:
 	var span := Heights.SIZE * Heights.STEP
 	var j := Heights.new()
-	# The grid's corner on a 64-tile step, so the hills under a spot stay put as the grid moves.
-	j.origin = ((focus - Vector2(span, span) * 0.5) / 64.0).floor() * 64.0
+	# The field keeps its place while the focus stays near its middle (a change to the ground then
+	# redoes only what it touches); else its corner on a 64-tile step round the focus, so the hills
+	# under a spot stay put as the grid moves.
+	if _centre != Vector2.INF and focus.distance_to(_centre) <= RECENTRE:
+		j.origin = _origin
+	else:
+		j.origin = ((focus - Vector2(span, span) * 0.5) / 64.0).floor() * 64.0
 	j.noise_seed = _seed
 	j.height = float(_values.get("height", 4.0))
 	j.hill_size = float(_values.get("hill_size", 160.0))
 	j.detail = float(_values.get("detail", 0.35))
 	j.shore = float(_values.get("shore", 24.0))
 	j.cliff_height = float(_values.get("cliff_height", 2.2))
-	var area := Rect2(j.origin - Vector2(64.0, 64.0), Vector2(span + 128.0, span + 128.0))
-	for c in _wet:
-		if area.has_point(Vector2(c) * 32.0):
-			j.wet_chunks[c] = _wet[c]
-	for c in _cliffs:
-		if area.has_point(Vector2(c) * 32.0):
-			j.cliffs.append_array(_cliffs[c])
-	if bool(_values.get("level_buildings", true)):
-		for c in _pads:
-			if area.has_point(Vector2(c) * 32.0):
-				j.pads.append_array(_pads[c])
+	j.layers = _layers
+	_layers = null  # the job's while it runs
+	# Shallow copies (a base's tens of thousands of buildings are gathered on the worker, not here):
+	# a chunk's list is only ever replaced here, never changed in place.
+	var inputs := [_wet.duplicate(), _wet_sigs.duplicate(), _cliffs.duplicate(), _cliff_sigs.duplicate(),
+		_pads.duplicate() if bool(_values.get("level_buildings", true)) else {}]
 	_job = j
+	_origin = j.origin
 	_centre = j.origin + Vector2(span, span) * 0.5
 	_dirty = false
-	_task = WorkerThreadPool.add_task(j.run, false, "Terrain Elevation heights")
+	_waited = 0.0
+	_since = 0.0
+	_task = WorkerThreadPool.add_task(_gather_and_run.bind(j, inputs), false, "Terrain Elevation heights")
+
+
+## On the worker: the field's inputs from the chunks in its square (and what its cliffs and water
+## are, for heights.gd's layers), then the field.
+static func _gather_and_run(j: Heights, inputs: Array) -> void:
+	var area := _area(j.origin)
+	var wet: Dictionary = inputs[0]
+	var wet_sigs: Dictionary = inputs[1]
+	var cliffs: Dictionary = inputs[2]
+	var cliff_sigs: Dictionary = inputs[3]
+	var pads: Dictionary = inputs[4]
+	var wet_sig := [0, 0, 0]
+	for c in wet:
+		if area.has_point(Vector2(c) * 32.0):
+			j.wet_chunks[c] = wet[c]
+			_add_sig(wet_sig, wet_sigs[c])
+	var cliff_sig := [0, 0, 0]
+	for c in cliffs:
+		if area.has_point(Vector2(c) * 32.0):
+			j.cliffs.append_array(cliffs[c])
+			_add_sig(cliff_sig, cliff_sigs[c])
+	j.wet_sig = PackedInt64Array(wet_sig)
+	j.cliffs_sig = PackedInt64Array(cliff_sig)
+	for c in pads:
+		if area.has_point(Vector2(c) * 32.0):
+			j.pads.append_array(pads[c])
+	j.run()
 
 
 func _finish_job() -> void:
@@ -269,13 +435,19 @@ func _finish_job() -> void:
 	var j := _job
 	_job = null
 	_task = -1
+	_layers = j.layers
 	if j.image != null and api.in_game() and bool(_values.get("enabled", true)) and not api.world.on_platform():
+		# Zenith 0.2.x reads the field's range from here instead of measuring every texel again.
+		j.image.set_meta(&"lift_range", j.lift)
 		api.terrain.set_heights(j.image, j.origin, Heights.STEP)
-		api.note("hills drawn round %s: %d cliffs, %d chunks with water, %d ms" % [str(_centre), j.cliffs.size(), j.wet_chunks.size(), j.millis])
+		api.note("hills drawn round %s: %d cliffs, %d chunks with water, %d buildings; %s worked out, %d ms" % [
+			str(_centre), j.cliffs.size(), j.wet_chunks.size(), j.pads.size(),
+			", ".join(j.redone) if not j.redone.is_empty() else "nothing", j.millis])
 
 
 func _wait_job() -> void:
 	if _job != null:
 		WorkerThreadPool.wait_for_task_completion(_task)
+		_layers = _job.layers
 		_job = null
 		_task = -1
