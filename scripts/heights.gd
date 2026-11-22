@@ -21,6 +21,11 @@ extends RefCounted
 ##           under the rock's front as before 0.1.7 (CLIFF_STEP_OLD_FROM to _TO), which buried
 ##           the face of a south-facing cliff to its column tops.
 ##           Past the end of a line the raise ramps back down (Factorio's gaps in a chain).
+##           `trace` (0.1.8): the step follows each cliff's own line (cliff_line: the corners' quarter
+##           circles, a chain's end a tile into its cell), a cliff decides only beside its own run (or
+##           in a gap), and one further away than the nearest counts for less: before, the cliffs
+##           round a turning chain lifted the ground a few tiles in front of a rock (a groove at its
+##           foot) and a corner's step stood up to 1.4 tiles off its rock.
 ##   water   everything eased down to 0 within `shore` tiles of water (or a platform's void), so
 ##           lakes and the sea stay at their level with the ground sloping down to them
 ##   edges   faded to 0 over the grid's last EDGE texels: past the grid the ground is flat
@@ -56,6 +61,9 @@ const CLIFF_BLUR := 6  # texels: how far the plateau beyond the cliffs is smooth
 ## slope this many tiles wide, over GAP_SOFTEN tiles.
 const GAP_SLOPE := 10.0
 const GAP_SOFTEN := 6.0
+## `trace`: a cliff further from a texel than the nearest one counts for less, by this much a tile
+## further (e^-x): another cliff's side doesn't reach through the nearest cliff's line into its ground.
+const CLIFF_NEAREST_FALLOFF := 0.5
 const PAD_MARGIN := 4.0  # tiles round a levelled building over which the ground blends back
 const CHUNK := 32
 
@@ -68,12 +76,19 @@ var detail := 1.0
 var shore := 28.0
 var cliff_height := 2.5
 var seat := true  # the hard step on the line (CLIFF_STEP_*); false: CLIFF_STEP_OLD_* as before 0.1.7
+## The step along each cliff's own line (cliff_line: a corner's quarter circle, a chain end's short run), and
+## each cliff deciding the ground's side only beside its own run (or past every run: a gap, a chain's end).
+## False: as 0.1.7, every cliff a straight 4-tile run through its position whose side reached 24 tiles past its
+## ends, so the corners round a cliff's run lifted the ground a few tiles out in front of it (a groove at the
+## rock's foot) and a corner's step stood up to 1.4 tiles off its rock.
+var trace := true
 var near_cliffs := true  # blue: how near a cliff (with `channels` 3)
 var channels := 2  # 3: red, green and blue (a Zenith with api.terrain.channels() 3); 2: red and green
 ## Vector2i chunk -> PackedByteArray of its 32 x 32 tile kinds (0 land, 1 water, 2 void), only for
 ## chunks with water or void (land needs nothing).
 var wet_chunks := {}
-## [[Vector2 position, Vector2 high side (unit)], ...]
+## [[Vector2 position, Vector2 high side (unit), String orientation (optional: without it a straight run
+## through the position)], ...]
 var cliffs: Array = []
 ## Buildings the ground is levelled under: [[Vector2 position, Vector2 half size], ...]
 var pads: Array = []
@@ -128,7 +143,7 @@ func run() -> void:
 			redone.append("hills")
 		l.hills_key = hills_key
 	var with_cliffs := cliff_height > 0.0 and not cliffs.is_empty()
-	var cliffs_key := [origin, cliff_height, cliffs_sig, seat] if with_cliffs else []
+	var cliffs_key := [origin, cliff_height, cliffs_sig, seat, trace] if with_cliffs else []
 	if l.cliffs_key != cliffs_key or l.raise.size() != n:
 		l.raise = PackedFloat32Array()
 		l.raise.resize(n)
@@ -264,6 +279,71 @@ func _hills_moved(l: Layers, old_origin: Vector2) -> bool:
 	return true
 
 
+## A cliff's own line, as Zenith's rock follows it (its tools/models/nature/cliffs.py): from the middle
+## of the cell's edge it comes in by to the middle of the edge it leaves by (x east, y south, the cell
+## 4 tiles square round `at`): straight across; a quarter circle of radius 2 round the corner between
+## two edges that meet; a chain's end from a tile inside the cell ("none": the rock tapers off there).
+## [0, start, end] for a straight run, [1, corner, start, end] for a quarter circle; the high ground on
+## the left going from start to end. Empty for an orientation it doesn't know.
+static func cliff_line(at: Vector2, orientation: String) -> Array:
+	var parts := orientation.split("-to-")
+	if parts.size() != 2:
+		return []
+	var a := _edge_of(parts[0])
+	var b := _edge_of(parts[1])
+	if a == Vector2.INF or b == Vector2.INF or (a == Vector2.ZERO and b == Vector2.ZERO) or a == b:
+		return []
+	if a == Vector2.ZERO:
+		return [0, at - b * 0.5, at + b]
+	if b == Vector2.ZERO:
+		return [0, at + a, at - a * 0.5]
+	if a == -b:
+		return [0, at + a, at + b]
+	return [1, at + a + b, at + a, at + b]
+
+
+static func _edge_of(name: String) -> Vector2:
+	match name:
+		"west": return Vector2(-2.0, 0.0)
+		"east": return Vector2(2.0, 0.0)
+		"north": return Vector2(0.0, -2.0)
+		"south": return Vector2(0.0, 2.0)
+		"none": return Vector2.ZERO
+	return Vector2.INF
+
+
+## Where point `p` is from a cliff's line (cliff_line): x how far past the line's ends (0 beside it),
+## y which side (tiles, + the high side): across a straight run its distance from the line; round a
+## quarter circle the distance from the circle; past an end, carried on straight from that end.
+static func line_offset(line: Array, p: Vector2) -> Vector2:
+	if int(line[0]) == 0:
+		var p0: Vector2 = line[1]
+		var p1: Vector2 = line[2]
+		var len := p0.distance_to(p1)
+		var dir := (p1 - p0) / len
+		var t := (p - p0).dot(dir)
+		return Vector2(maxf(maxf(-t, t - len), 0.0), (p - p0).dot(Vector2(dir.y, -dir.x)))
+	var c: Vector2 = line[1]
+	var e0: Vector2 = line[2]
+	var e1: Vector2 = line[3]
+	var d0 := (e0 - c) * 0.5
+	var d1 := (e1 - c) * 0.5
+	var v := p - c
+	var a0 := v.dot(d0)
+	var a1 := v.dot(d1)
+	# Going from e0 the heading is d1, at e1 it is -d0; the high side on the left of it.
+	var up0 := Vector2(d1.y, -d1.x)
+	if a0 >= 0.0 and a1 >= 0.0:
+		var r := v.length()
+		return Vector2(0.0, (r - 2.0) if up0.dot(d0) > 0.0 else (2.0 - r))
+	var past0 := -a1  # past the start (towards -d1)
+	var past1 := -a0  # past the end (towards -d0)
+	if a1 < 0.0 and (a0 >= 0.0 or past0 <= past1):
+		return Vector2(past0, (p - e0).dot(up0))
+	var up1 := Vector2(-d0.y, d0.x)
+	return Vector2(past1, (p - e1).dot(up1))
+
+
 ## Terraces from the cliffs into `raise`. Near the cliffs (CLIFF_NEAR): every cliff splats which
 ## side of it each texel is on (0 low, 1 high, the step behind the rock), weighted by nearness, so
 ## the pieces of a chain blend into one edge. Beyond: each texel takes the blended value of the
@@ -291,14 +371,33 @@ func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array) -> void:
 	# texel: inside a chain each piece's neighbours no longer soften its step (before 0.1.7 they
 	# did, leaving a third of the terrace on the line and a tenth at the rock's foot).
 	var inside := PackedFloat32Array()
-	if seat:
-		inside.resize(n)
+	# `trace`: each cliff's own line (cliff_line), else a straight 4-tile run through its position.
+	var lines: Array = []
+	if trace:
 		for c in cliffs:
+			var line: Array = cliff_line(c[0], str(c[2])) if c.size() > 2 else []
+			if line.is_empty():
+				var at0: Vector2 = c[0]
+				var run0 := Vector2(-c[1].y, c[1].x)
+				line = [0, at0 - run0 * 2.0, at0 + run0 * 2.0]
+			lines.append(line)
+	var nearest := PackedFloat32Array()  # `trace`: tiles to the nearest cliff's run
+	var offsets: Array = []  # `trace`: each cliff's line_offset over its window, row by row (read twice)
+	if trace:
+		nearest.resize(n)
+		nearest.fill(1.0e9)
+	if seat or trace:
+		inside.resize(n)
+		for ck in cliffs.size():
+			var c: Array = cliffs[ck]
 			var at: Vector2 = c[0]
 			var up: Vector2 = c[1]
 			var run := Vector2(-up.y, up.x)
 			var ci := int(floor((at.x - origin.x) / STEP))
 			var cj := int(floor((at.y - origin.y) / STEP))
+			var offs := PackedVector2Array()
+			if trace:
+				offsets.append(offs)
 			if ci < -rad or cj < -rad or ci >= SIZE + rad or cj >= SIZE + rad:
 				continue
 			for j2 in range(maxi(cj - rad, 0), mini(cj + rad + 1, SIZE)):
@@ -306,11 +405,22 @@ func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array) -> void:
 					var rel := _centre(i2, j2) - at
 					# Within a run (a 4-tile segment), easing out over a tile past its end, so a gap (a
 					# blown-up cliff) still opens fully a tile in.
-					var ins := 1.0 - clampf(absf(rel.dot(run)) - 2.0, 0.0, 1.0)
+					var ins := 0.0
 					var idx := j2 * SIZE + i2
+					if trace:
+						var off := line_offset(lines[ck], _centre(i2, j2))
+						offs.append(off)
+						if absf(off.y) <= CLIFF_NEAR:
+							ins = 1.0 - clampf(off.x, 0.0, 1.0)
+						var dd0 := off.length()
+						if dd0 < nearest[idx]:
+							nearest[idx] = dd0
+					else:
+						ins = 1.0 - clampf(absf(rel.dot(run)) - 2.0, 0.0, 1.0)
 					if ins > inside[idx]:
 						inside[idx] = ins
-	for c in cliffs:
+	for ck in cliffs.size():
+		var c: Array = cliffs[ck]
 		var at: Vector2 = c[0]
 		var up: Vector2 = c[1]
 		var run := Vector2(-up.y, up.x)
@@ -318,11 +428,25 @@ func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array) -> void:
 		var cj := int(floor((at.y - origin.y) / STEP))
 		if ci < -rad or cj < -rad or ci >= SIZE + rad or cj >= SIZE + rad:
 			continue
+		var offs: PackedVector2Array = offsets[ck] if trace else PackedVector2Array()
+		var at_off := 0
 		for j2 in range(maxi(cj - rad, 0), mini(cj + rad + 1, SIZE)):
 			for i2 in range(maxi(ci - rad, 0), mini(ci + rad + 1, SIZE)):
-				var rel := _centre(i2, j2) - at
-				var along := absf(rel.dot(run))
-				var side := rel.dot(up)
+				# Tiles past the cliff's run (0 beside it; along - 2 for a straight 4-tile run through its
+				# position) and which side of its line.
+				var past := 0.0
+				var side := 0.0
+				var along := 0.0
+				if trace:
+					var off := offs[at_off]
+					at_off += 1
+					past = off.x
+					side = off.y
+					along = past + 2.0
+				else:
+					var rel := _centre(i2, j2) - at
+					along = absf(rel.dot(run))
+					side = rel.dot(up)
 				# Distance to the cliff's run (a 4-tile segment), not to its middle.
 				var dd := Vector2(maxf(along - 2.0, 0.0), side).length()
 				if dd > CLIFF_NEAR:
@@ -331,11 +455,17 @@ func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array) -> void:
 				# of a chain) the step opens into a slope, so no bare wall is left standing.
 				var open := clampf((along - 2.0) / GAP_SOFTEN, 0.0, 1.0)
 				var idx := j2 * SIZE + i2
-				if seat:
+				if seat or trace:
 					open *= 1.0 - inside[idx]
 				var widen := open * GAP_SLOPE * 0.5
 				var k := smoothstep(step_from - widen, step_to + widen, side)
 				var w := 1.0 / (1.0 + dd * dd * 0.25)
+				if trace:
+					# Only beside its own run, or where the texel is beside no run at all (a gap, past a
+					# chain's end): a cliff's side reached on past its ends into its neighbours' ground.
+					w *= maxf(1.0 - clampf(past, 0.0, 1.0), 1.0 - inside[idx])
+					# (Not in a gap, beside no run: there the cliffs round it make the slope together.)
+					w *= exp(-(dd - nearest[idx]) * CLIFF_NEAREST_FALLOFF * inside[idx])
 				wsum[idx] += w
 				ssum[idx] += w * k
 				var cv := 1.0 - smoothstep(0.0, CLIFF_END_RAMP, along - 2.0)

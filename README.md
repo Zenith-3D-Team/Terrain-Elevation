@@ -38,6 +38,7 @@ On its page of the Add-ons menu:
 | Fade new hills in | 0.6 s | New hills rise over this time instead of popping up (0: at once; needs a Zenith that knows `fade_in`) |
 | Cliff height | 2.2 tiles | How much higher a cliff's high side is (0: cliffs just sit on the hills) |
 | Step on the cliff's line | on | The ground steps up right at the cliff's line, so the rock's whole face shows (off: the step under the rock's front, as before 0.1.7) |
+| Step follows the rock | on | The step follows each cliff's own rock (round its corners, to a chain's end), and only the cliff beside the ground decides which side of the step it is on (off: as 0.1.7, with a groove a tile or two in front of the rock and corners' steps off their rock) |
 | Bare ground by cliffs | on | The ground at a cliff's foot and along its top drawn as bare rock and dirt, as Factorio's scree (needs a Zenith that reads a third channel, `api.terrain.channels()`) |
 
 ## How it works
@@ -60,8 +61,10 @@ is copied across, and only the new strips are worked out:
 
 - **Hills:** fractal noise over the map, seeded by the save and planet, so a spot always has the
   same height.
-- **Cliffs:** terraces. Near the cliffs the ground blends every cliff round it (which side it is on), so a chain
-  of pieces makes one smooth edge; further out the high side stays high, so a ring of cliffs stands up as a
+- **Cliffs:** terraces. Near the cliffs the ground blends the cliffs round it (which side it is on), so a chain
+  of pieces makes one smooth edge: each cliff only beside its own run, along its rock's own line (straight,
+  a corner's quarter circle round its cell's corner, a chain's end a tile into its cell), a nearer one
+  counting for more; further out the high side stays high, so a ring of cliffs stands up as a
   plateau, and past the end of a line the step ramps back down. The step is hard and on the cliff's line
   (within 0.2 tile either side; on the 2-tile grid within a texel), so the ground on the low side is low
   under the rock's whole face whichever way the cliff faces, and Zenith seats the rock in it: on the low
@@ -70,7 +73,8 @@ is copied across, and only the new strips are worked out:
   (fully within 1.5 tiles of the rock, fading out 6 tiles out on the low side and 3.5 on the high), and
   Zenith tints the ground there to bare rock and dirt.
 - **Water:** everything eases down to 0 near water, so lakes keep their level.
-- **Buildings:** the ground is levelled under each building, neighbours sharing one floor.
+- **Buildings:** the ground is levelled under each building, neighbours sharing one floor (not under
+  cars, tanks, spidertrons or trains: Zenith 0.2.3 leaves vehicles out of `buildings_in_chunk`).
 - **Blown-up cliffs:** where a cliff is gone the step opens into a slope about 10 tiles wide.
 - **Edges:** the grid fades to flat at its border.
 
@@ -98,12 +102,29 @@ than pop up.
 ## Tests
 
 `tests/heights_test.gd` checks the cliffs' step against its table (where the ground stands across a
-straight cliff for each facing, with the step on the line and the old one), a gap opening into a
-slope, and the third channel. It needs no add-on API: run it with any Godot 4.4+ project, e.g. from
+straight cliff for each facing, with the step on the line and the old one), each piece's own line
+(corners' quarter circles, chain ends), a closed chain round a plateau with outer and inner corners
+and staircase sides (no groove in front of any piece, the ground 2 tiles out on the low ground; 0.1.7's
+way had both), a gap opening into a slope, and the third channel. It needs no add-on API: run it with any Godot 4.4+ project, e.g. from
 Zenith's client folder, `godot --headless --path client -s <this folder>/tests/heights_test.gd`.
 
 ## Changes
 
+- **0.1.8:** no groove at a cliff's foot. Every cliff decided which side of its step the ground was on
+  as far as 24 tiles past the ends of its 4-tile run, so round a chain that turns (Factorio's cliffs
+  wander, and every plateau has corners) the cliffs further along lifted the ground in front of a rock:
+  held down by its own cliff at the foot, the ground rose again 0.3-0.7 tiles (of a 2.5-tile terrace) a
+  few tiles out, a groove a tile or two in front of the rock. And a corner's step ran straight through
+  its cell's middle, 0.8-1.4 tiles off the rock's quarter circle, lifting the ground in front of an
+  outer corner by up to 1.9 tiles a tile out. Now each cliff's step follows its rock's own line (the
+  corners' quarter circles, a chain's end a tile into its cell), a cliff decides only beside its own run
+  (or in a gap, where the cliffs round it make the slope together, as before), and a cliff further away
+  than the nearest counts for less. On a plateau with every kind of piece the groove is gone (at most
+  0.01 tile, was up to 0.72) and the ground 2 tiles out is the low ground (at most 0.09, was up to 1.5).
+  Cost: about 0.2 s more on the worker thread for 560 cliffs, only when the cliffs change. Cliffs now
+  come with their orientation. The old way behind the setting *Step follows the rock*. (Zenith's own
+  part, in Zenith: the flat ground in front of a cliff was shaded as a 21-33 degree slope and lost its
+  decoratives, `--cliff-ground-normal=old`.)
 - **0.1.7:** cliffs seated in their terrace. The step moved from under the rock's front (-1.2 to -0.2
   tiles onto the high side) onto the cliff's line (-0.2 to 0.2), and inside a chain the pieces no longer
   soften each other's step (only a real end or a gap opens into a slope), so a south-facing cliff's face

@@ -36,6 +36,7 @@ func _field(seat: bool) -> Heights:
 	j.origin = Vector2(-768.0, -768.0)
 	j.cliff_height = 1.0
 	j.seat = seat
+	j.trace = seat  # old: 0.1.6 as it was (no step along the rock's own line either)
 	for ch in CHAINS:
 		var up := Main._high_side(ch[0])
 		var line: Vector2 = ch[1]
@@ -93,7 +94,119 @@ func _table(seat: bool, want: Array) -> void:
 				"%s near a cliff: foot %.2f, apron %.2f, crest side %.2f, far %.2f" % [CHAINS[c][0], foot, apron, crest, far])
 
 
+## A closed chain of cliffs round a plateau with a bay and staircase sides (every piece Factorio has but
+## the ends), high ground inside: [[position, orientation], ...] on Factorio's 4-tile cells (x even, y + 0.5).
+static func _loop() -> Array:
+	var dirs := {"E": Vector2i(1, 0), "W": Vector2i(-1, 0), "N": Vector2i(0, -1), "S": Vector2i(0, 1)}
+	var names := {Vector2i(1, 0): "east", Vector2i(-1, 0): "west", Vector2i(0, -1): "north", Vector2i(0, 1): "south"}
+	# Anticlockwise on the map (y south), so the inside is on the left: Factorio's high side.
+	var walk := "SSSSSSSSSSS" + "ESESES" + "EEEEEEE" + "NNN" + "WNWNWN" + "NNNN" + "EEEE" + "NNNN" + "WWWWWWWWWWW"
+	var cells: Array = [Vector2i(-3, 0)]
+	for m in walk:
+		cells.append(cells[-1] + dirs[m])
+	cells.pop_back()  # back at the start
+	var out: Array = []
+	var n := cells.size()
+	for k in n:
+		var prev: Vector2i = cells[(k - 1 + n) % n]
+		var cur: Vector2i = cells[k]
+		var nxt: Vector2i = cells[(k + 1) % n]
+		out.append([Vector2(cur.x * 4.0, cur.y * 4.0 + 0.5), "%s-to-%s" % [names[prev - cur], names[nxt - cur]]])
+	return out
+
+
+## The rock's own line at t (0-1) of a piece (Zenith's tools/models/nature/cliffs.py), and the unit
+## towards its face (the low side): from Heights.cliff_line, which follows it.
+static func _rock_point(line: Array, t: float) -> Array:
+	if int(line[0]) == 0:
+		var p0: Vector2 = line[1]
+		var p1: Vector2 = line[2]
+		var dir := (p1 - p0).normalized()
+		return [p0.lerp(p1, t), Vector2(-dir.y, dir.x)]
+	var c: Vector2 = line[1]
+	var d0: Vector2 = (line[2] - c) * 0.5
+	var d1: Vector2 = (line[3] - c) * 0.5
+	var v := (d0 * cos(t * PI * 0.5) + d1 * sin(t * PI * 0.5))
+	var p := c + v * 2.0
+	# Low side: away from the corner for an outer piece (high inside the arc), towards it for an inner.
+	var up0 := Vector2(d1.y, -d1.x)
+	return [p, v if up0.dot(d0) < 0.0 else -v]
+
+
+## The plateau's ground in front of every piece of the loop: no groove (the ground rising again further
+## out from the rock's foot), nothing raised 2 tiles out; 0.1.7's way (trace off) had both.
+func _loop_test() -> void:
+	var loop := _loop()
+	for trace in [true, false]:
+		var j := Heights.new()
+		j.origin = Vector2(-768.0, -768.0)
+		j.cliff_height = 2.5
+		j.trace = trace
+		for c in loop:
+			j.cliffs.append([c[0], Main._high_side(c[1]), c[1]])
+		var raise := PackedFloat32Array()
+		raise.resize(Heights.SIZE * Heights.SIZE)
+		var near := PackedFloat32Array()
+		near.resize(Heights.SIZE * Heights.SIZE)
+		var t0 := Time.get_ticks_usec()
+		j._cliffs(raise, near)
+		var ms := (Time.get_ticks_usec() - t0) / 1000.0
+		var worst := {}  # kind -> [groove, out 2 tiles, inward pieces]
+		var inward := 0
+		for c in loop:
+			var line := Heights.cliff_line(c[0], c[1])
+			check(not line.is_empty(), "a line for %s" % c[1])
+			var kind: String = c[1]
+			for ti in range(1, 8):
+				var rp := _rock_point(line, ti / 8.0)
+				var p: Vector2 = rp[0]
+				var low: Vector2 = rp[1]
+				if _sample(j, raise, p - low * 3.0) > _sample(j, raise, p + low * 3.0):
+					inward += 1
+				var groove := 0.0
+				var least := 1.0e9
+				for ri in range(2, 25):  # 0.5 to 6 tiles out
+					var v := _sample(j, raise, p + low * ri * 0.25)
+					least = minf(least, v)
+					groove = maxf(groove, v - least)
+				var w: Array = worst.get(kind, [0.0, 0.0])
+				worst[kind] = [maxf(w[0], groove), maxf(w[1], _sample(j, raise, p + low * 2.0))]
+		var most_groove := 0.0
+		for kind in worst:
+			most_groove = maxf(most_groove, worst[kind][0])
+		print("loop, trace %s (%.0f ms): %s" % [trace, ms, str(worst)])
+		check(inward == loop.size() * 7, "the loop's high ground is inside, behind every rock (%d of %d)" % [inward, loop.size() * 7])
+		if trace:
+			for kind in worst:
+				check(worst[kind][0] < 0.05, "%s: no groove in front of the rock (%.2f tiles)" % [kind, worst[kind][0]])
+				check(worst[kind][1] < 0.15, "%s: the ground 2 tiles out on the low ground (%.2f tiles)" % [kind, worst[kind][1]])
+		else:
+			check(most_groove > 0.3, "trace off: 0.1.7's groove as it was (%.2f)" % most_groove)
+
+
+## Each piece's line: corners round the cell's corner, ends from a tile inside, where a point is from it.
+func _line_test() -> void:
+	var at := Vector2(10.0, 20.5)
+	check(Heights.cliff_line(at, "west-to-east") == [0, at + Vector2(-2, 0), at + Vector2(2, 0)], "a straight piece edge to edge")
+	check(Heights.cliff_line(at, "none-to-east") == [0, at + Vector2(-1, 0), at + Vector2(2, 0)], "a chain's start a tile in")
+	check(Heights.cliff_line(at, "west-to-none") == [0, at + Vector2(-2, 0), at + Vector2(1, 0)], "a chain's end a tile in")
+	check(Heights.cliff_line(at, "west-to-north") == [1, at + Vector2(-2, -2), at + Vector2(-2, 0), at + Vector2(0, -2)], "a corner round the cell's corner")
+	check(Heights.cliff_line(at, "none-to-none").is_empty() and Heights.cliff_line(at, "bogus").is_empty(), "no line for the unknown")
+	# west-to-north: the high ground's corner, inside the arc; west-to-south: a bay, the high ground outside.
+	var outer := Heights.cliff_line(at, "west-to-north")
+	var mid := at + Vector2(-2, -2) + Vector2(1, 1).normalized() * 2.0
+	check(absf(Heights.line_offset(outer, mid).y) < 1e-4 and Heights.line_offset(outer, mid).x == 0.0, "on the arc: side 0")
+	check(Heights.line_offset(outer, at + Vector2(-1.5, -1.5)).y > 0.0 and Heights.line_offset(outer, at).y < 0.0, "outer: high inside, low outside")
+	var inner := Heights.cliff_line(at, "west-to-south")
+	check(Heights.line_offset(inner, at + Vector2(-1.5, 1.5)).y < 0.0 and Heights.line_offset(inner, at).y > 0.0, "inner: low inside, high outside")
+	var past := Heights.line_offset(outer, at + Vector2(-5.0, 0.5))
+	check(is_equal_approx(past.x, 3.0) and is_equal_approx(past.y, 0.5) == false and absf(past.y - (-0.5)) < 1e-4,
+		"past the start, carried on straight: %s" % str(past))
+
+
 func _init() -> void:
+	_line_test()
+	_loop_test()
 	_table(true, SEATED)
 	_table(false, OLD)
 	# A gap (one cliff blown up) still opens into a slope: in the gap the ground a tile out on the low
@@ -101,6 +214,7 @@ func _init() -> void:
 	var g := Heights.new()
 	g.origin = Vector2(-768.0, -768.0)
 	g.cliff_height = 1.0
+	g.trace = OS.get_environment("GAP_TRACE") != "0"
 	var up := Main._high_side("west-to-east")
 	for k in range(-12, 13):
 		if k != 0:

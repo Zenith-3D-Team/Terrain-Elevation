@@ -76,7 +76,7 @@ var _seed := 0
 
 var _read := {}  # Vector2i -> true: chunks whose water, cliffs and buildings were read
 var _wet := {}  # Vector2i -> PackedByteArray: chunks with water or void
-var _cliffs := {}  # Vector2i -> [[Vector2 position, Vector2 high side], ...]
+var _cliffs := {}  # Vector2i -> [[Vector2 position, Vector2 high side, String orientation], ...]
 var _pads := {}  # Vector2i -> [[Vector2 position, Vector2 half size], ...]: buildings levelled under
 var _wet_sigs := {}  # Vector2i -> signature (_sig) of the same, kept beside each
 var _cliff_sigs := {}
@@ -125,6 +125,8 @@ func addon_start(a) -> void:
 		"section": "Cliffs", "note": "How much higher the ground is on a cliff's high side. 0: cliffs on the hills as they are."})
 	_values["cliff_seat"] = s.add("cliff_seat", "bool", true, "Step on the cliff's line", {"section": "Cliffs",
 		"note": "The ground steps up right at the cliff's line, so the rock's whole face shows. Off: the step under the rock's front, as before 0.1.7 (a south-facing cliff's face half buried)."})
+	_values["cliff_trace"] = s.add("cliff_trace", "bool", true, "Step follows the rock", {"section": "Cliffs",
+		"note": "The step follows each cliff's own rock, round its corners and to a chain's end, and only the cliff beside it decides which side the ground is on. Off: as 0.1.7 (a groove a tile or two in front of the rock, where the cliffs round it lifted the ground; corners' steps off their rock)."})
 	_values["cliff_ground"] = s.add("cliff_ground", "bool", true, "Bare ground by cliffs", {"section": "Cliffs",
 		"note": "The ground at a cliff's foot and along its top drawn as bare rock and dirt, as Factorio's cliffs' scree. Needs a Zenith that reads it (0.2.3); its own switch: --cliff-ground-tint=off."})
 	_values["responsive"] = s.add("responsive", "bool", true, "Hills arrive with the chunks", {"section": "Terrain",
@@ -386,7 +388,7 @@ func _read_some() -> void:
 		for cl in api.terrain.cliffs_in_chunk(c):
 			var up := _high_side(str(cl["orientation"]))
 			if up != Vector2.ZERO:
-				found.append([cl["position"], up])
+				found.append([cl["position"], up, str(cl["orientation"])])
 		_keep(_cliffs, _cliff_sigs, c, found, _sig(found))
 		if api.terrain.has_method("buildings_in_chunk"):
 			var pads: Array = api.terrain.buildings_in_chunk(c)
@@ -479,6 +481,7 @@ func _start_job(focus: Vector2, ahead: Vector2, urgent: bool) -> void:
 	j.shore = float(_values.get("shore", 28.0))
 	j.cliff_height = float(_values.get("cliff_height", 2.2))
 	j.seat = bool(_values.get("cliff_seat", true))
+	j.trace = bool(_values.get("cliff_trace", true))
 	j.near_cliffs = bool(_values.get("cliff_ground", true))
 	# Three channels only for a Zenith that reads them: an older one turned the image into one channel.
 	j.channels = int(api.terrain.channels()) if api.terrain.has_method("channels") else 2
