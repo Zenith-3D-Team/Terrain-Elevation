@@ -49,10 +49,10 @@ const CHUNK := 32
 # In:
 var origin := Vector2.ZERO
 var noise_seed := 0
-var height := 4.0
-var hill_size := 160.0
-var detail := 0.35
-var shore := 24.0
+var height := 6.0
+var hill_size := 192.0
+var detail := 1.0
+var shore := 28.0
 var cliff_height := 2.5
 ## Vector2i chunk -> PackedByteArray of its 32 x 32 tile kinds (0 land, 1 water, 2 void), only for
 ## chunks with water or void (land needs nothing).

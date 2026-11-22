@@ -84,13 +84,13 @@ func addon_start(a) -> void:
 	var s = api.settings
 	_values["enabled"] = s.add("enabled", "bool", true, "Hills", {"section": "Terrain",
 		"note": "Draws hills under the factory. Factorio itself stays flat."})
-	_values["height"] = s.add("height", "number", 4.0, "Hill height", {"min": 0.0, "max": 16.0, "step": 0.5, "unit": "tiles",
+	_values["height"] = s.add("height", "number", 6.0, "Hill height", {"min": 0.0, "max": 16.0, "step": 0.5, "unit": "tiles",
 		"section": "Terrain", "note": "The highest the hills rise. Keep it low for belts and rails to look right on slopes."})
-	_values["hill_size"] = s.add("hill_size", "number", 160.0, "Hill size", {"min": 48.0, "max": 480.0, "step": 8.0, "unit": "tiles",
+	_values["hill_size"] = s.add("hill_size", "number", 192.0, "Hill size", {"min": 48.0, "max": 480.0, "step": 8.0, "unit": "tiles",
 		"section": "Terrain", "note": "How wide a hill is. Wider hills are gentler slopes."})
-	_values["detail"] = s.add("detail", "number", 0.35, "Small bumps", {"min": 0.0, "max": 1.0, "step": 0.05,
+	_values["detail"] = s.add("detail", "number", 1.0, "Small bumps", {"min": 0.0, "max": 1.0, "step": 0.05,
 		"section": "Terrain", "note": "Little rises and dips on top of the hills."})
-	_values["shore"] = s.add("shore", "number", 24.0, "Flat ground by water", {"min": 0.0, "max": 96.0, "step": 4.0, "unit": "tiles",
+	_values["shore"] = s.add("shore", "number", 28.0, "Flat ground by water", {"min": 0.0, "max": 96.0, "step": 4.0, "unit": "tiles",
 		"section": "Terrain", "note": "How far from lakes and the sea the ground slopes down to the water's level."})
 	_values["cliff_height"] = s.add("cliff_height", "number", 2.2, "Cliff height", {"min": 0.0, "max": 8.0, "step": 0.5, "unit": "tiles",
 		"section": "Cliffs", "note": "How much higher the ground is on a cliff's high side. 0: cliffs on the hills as they are."})
@@ -381,10 +381,10 @@ func _start_job(focus: Vector2) -> void:
 	else:
 		j.origin = ((focus - Vector2(span, span) * 0.5) / 64.0).floor() * 64.0
 	j.noise_seed = _seed
-	j.height = float(_values.get("height", 4.0))
-	j.hill_size = float(_values.get("hill_size", 160.0))
-	j.detail = float(_values.get("detail", 0.35))
-	j.shore = float(_values.get("shore", 24.0))
+	j.height = float(_values.get("height", 6.0))
+	j.hill_size = float(_values.get("hill_size", 192.0))
+	j.detail = float(_values.get("detail", 1.0))
+	j.shore = float(_values.get("shore", 28.0))
 	j.cliff_height = float(_values.get("cliff_height", 2.2))
 	j.layers = _layers
 	_layers = null  # the job's while it runs

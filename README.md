@@ -29,10 +29,10 @@ On its page of the Add-ons menu:
 | Setting | Default | |
 |---|---|---|
 | Hills | on | Draws the hills |
-| Hill height | 4 tiles | The highest they rise. Keep it low: belts and rails tilt with the ground |
-| Hill size | 160 tiles | How wide a hill is; wider is gentler |
-| Small bumps | 0.35 | Little rises and dips on top |
-| Flat ground by water | 24 tiles | How far from water the ground slopes down to the water's level |
+| Hill height | 6 tiles | The highest they rise. Keep it low: belts and rails tilt with the ground |
+| Hill size | 192 tiles | How wide a hill is; wider is gentler |
+| Small bumps | 1.0 | Little rises and dips on top |
+| Flat ground by water | 28 tiles | How far from water the ground slopes down to the water's level |
 | Level the ground under buildings | on | Flattens the hills under every building, belts, rails and pipes included, blending back over 4 tiles |
 | Cliff height | 2.2 tiles | How much higher a cliff's high side is (0: cliffs just sit on the hills) |
 
