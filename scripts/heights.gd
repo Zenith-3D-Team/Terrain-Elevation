@@ -13,16 +13,24 @@ extends RefCounted
 ##           it is on, weighted by how near), so a chain of cliff pieces turning corners makes one
 ##           smooth edge; further out that is carried on from the nearest ground near a cliff and
 ##           smoothed, so a ring of cliffs stands up as a plateau and the high side of a line
-##           stays high. The rock itself sits on the low ground: the step rises under it, from
-##           CLIFF_STEP_FROM to CLIFF_STEP_TO tiles onto the high side, so the high ground stays
-##           level right up into the rock and the rock's face is the drop.
+##           stays high. The step rises across the cliff's line, from CLIFF_STEP_FROM to
+##           CLIFF_STEP_TO tiles (a hard step, within one texel either side of the line), so the
+##           rock's whole face stands clear of the ground on the low side and the high ground runs
+##           level up to its crest; Zenith seats the rock in it (on the low ground, grown with a
+##           terrace taller than its own height, never under the high ground). `seat` off: the step
+##           under the rock's front as before 0.1.7 (CLIFF_STEP_OLD_FROM to _TO), which buried
+##           the face of a south-facing cliff to its column tops.
 ##           Past the end of a line the raise ramps back down (Factorio's gaps in a chain).
 ##   water   everything eased down to 0 within `shore` tiles of water (or a platform's void), so
 ##           lakes and the sea stay at their level with the ground sloping down to them
 ##   edges   faded to 0 over the grid's last EDGE texels: past the grid the ground is flat
 ##
 ## The image has two channels: red the ground's height, green the same without the cliffs'
-## terraces, which Zenith lifts the cliff models by so the rock sits on the low ground.
+## terraces, which Zenith lifts the cliff models by so the rock sits on the low ground; and with
+## `channels` 3 (a Zenith that reads it: api.terrain.channels()) a third, blue, how near a cliff
+## each texel is (0-1, `near_cliffs`: TINT_NEAR tiles from the rock and fading out to
+## TINT_LOW_REACH on the low side, TINT_HIGH_REACH on the high), where Zenith tints the ground
+## to bare rock and dirt, as Factorio's cliffs' scree lies at their foot.
 ##
 ## Each stage's result is kept (`layers`, which main.gd hands from one field to the next) with
 ## what it was worked out from, and a stage whose inputs are as they were isn't worked out again:
@@ -36,8 +44,13 @@ const EDGE := 48  # texels faded to flat at the grid's border
 const CLIFF_REACH := 96.0  # tiles from a cliff its terrace reaches before fading back
 const CLIFF_NEAR := 24.0  # tiles round a cliff in which the cliffs are blended
 const CLIFF_END_RAMP := 16.0  # tiles past a line's end over which its raise ramps back down
-const CLIFF_STEP_FROM := -1.2  # tiles onto the high side where the step starts (under the rock, behind its front)
-const CLIFF_STEP_TO := -0.2  # and where it is at full height: the high ground runs flat right up to the rock
+const CLIFF_STEP_FROM := -0.2  # tiles across the line (negative: the low side) where the step starts
+const CLIFF_STEP_TO := 0.2  # and where it is at full height, on the high side: a hard step on the line
+const CLIFF_STEP_OLD_FROM := -1.2  # `seat` off, as before 0.1.7: the step under the rock, behind its front
+const CLIFF_STEP_OLD_TO := -0.2
+const TINT_NEAR := 1.5  # tiles from a cliff's run within which the ground is fully tinted
+const TINT_LOW_REACH := 6.0  # tiles out on the low side where the tint has faded out (the scree's apron)
+const TINT_HIGH_REACH := 3.5  # and on the high side (the crest's stones)
 const CLIFF_BLUR := 6  # texels: how far the plateau beyond the cliffs is smoothed
 ## Past a cliff's run (the gap a cliff explosive left, or a chain's end) the step softens into a
 ## slope this many tiles wide, over GAP_SOFTEN tiles.
@@ -54,6 +67,9 @@ var hill_size := 192.0
 var detail := 1.0
 var shore := 28.0
 var cliff_height := 2.5
+var seat := true  # the hard step on the line (CLIFF_STEP_*); false: CLIFF_STEP_OLD_* as before 0.1.7
+var near_cliffs := true  # blue: how near a cliff (with `channels` 3)
+var channels := 2  # 3: red, green and blue (a Zenith with api.terrain.channels() 3); 2: red and green
 ## Vector2i chunk -> PackedByteArray of its 32 x 32 tile kinds (0 land, 1 water, 2 void), only for
 ## chunks with water or void (land needs nothing).
 var wet_chunks := {}
@@ -85,6 +101,7 @@ class Layers:
 	var hills := PackedFloat32Array()  # the noise
 	var cliffs_key: Array = []
 	var raise := PackedFloat32Array()  # the cliffs' terraces (zeros without cliffs)
+	var near := PackedFloat32Array()  # how near a cliff, 0-1 (zeros without cliffs)
 	var water_key: Array = []
 	var water := PackedFloat32Array()  # texels to the nearest water (empty: none in the grid)
 	var base_key: Array = []
@@ -111,12 +128,14 @@ func run() -> void:
 			redone.append("hills")
 		l.hills_key = hills_key
 	var with_cliffs := cliff_height > 0.0 and not cliffs.is_empty()
-	var cliffs_key := [origin, cliff_height, cliffs_sig] if with_cliffs else []
+	var cliffs_key := [origin, cliff_height, cliffs_sig, seat] if with_cliffs else []
 	if l.cliffs_key != cliffs_key or l.raise.size() != n:
 		l.raise = PackedFloat32Array()
 		l.raise.resize(n)
+		l.near = PackedFloat32Array()
+		l.near.resize(n)
 		if with_cliffs:
-			_cliffs(l.raise)
+			_cliffs(l.raise, l.near)
 			redone.append("cliffs")
 		l.cliffs_key = cliffs_key
 	var with_water := shore > 0.0 and not wet_chunks.is_empty()
@@ -152,12 +171,23 @@ func run() -> void:
 		_pads(h)
 		redone.append("buildings")
 	lift = l.lift
-	var rg := PackedFloat32Array()
-	rg.resize(n * 2)
-	for idx in n:
-		rg[idx * 2] = full[idx]
-		rg[idx * 2 + 1] = h[idx]
-	image = Image.create_from_data(SIZE, SIZE, false, Image.FORMAT_RGF, rg.to_byte_array())
+	if channels >= 3:
+		var tint := l.near if near_cliffs and l.near.size() == n else PackedFloat32Array()
+		var rgb := PackedFloat32Array()
+		rgb.resize(n * 3)
+		for idx in n:
+			rgb[idx * 3] = full[idx]
+			rgb[idx * 3 + 1] = h[idx]
+			if not tint.is_empty():
+				rgb[idx * 3 + 2] = tint[idx]
+		image = Image.create_from_data(SIZE, SIZE, false, Image.FORMAT_RGBF, rgb.to_byte_array())
+	else:
+		var rg := PackedFloat32Array()
+		rg.resize(n * 2)
+		for idx in n:
+			rg[idx * 2] = full[idx]
+			rg[idx * 2 + 1] = h[idx]
+		image = Image.create_from_data(SIZE, SIZE, false, Image.FORMAT_RGF, rg.to_byte_array())
 	millis = Time.get_ticks_msec() - t0
 
 
@@ -238,8 +268,9 @@ func _hills_moved(l: Layers, old_origin: Vector2) -> bool:
 ## side of it each texel is on (0 low, 1 high, the step behind the rock), weighted by nearness, so
 ## the pieces of a chain blend into one edge. Beyond: each texel takes the blended value of the
 ## nearest texel near a cliff (a two-pass chamfer carrying it), box-blurred so the plateau's far
-## edges are soft, faded out by CLIFF_REACH.
-func _cliffs(raise: PackedFloat32Array) -> void:
+## edges are soft, faded out by CLIFF_REACH. Into `near` how near a cliff each texel is (0-1, see
+## the top): the most of any cliff's, faded where a line ends as its raise is.
+func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array) -> void:
 	var n := SIZE * SIZE
 	var wsum := PackedFloat32Array()
 	wsum.resize(n)
@@ -253,6 +284,32 @@ func _cliffs(raise: PackedFloat32Array) -> void:
 	var cover := PackedFloat32Array()
 	cover.resize(n)
 	var rad := int(ceil(CLIFF_NEAR / STEP))
+	var step_from := CLIFF_STEP_FROM if seat else CLIFF_STEP_OLD_FROM
+	var step_to := CLIFF_STEP_TO if seat else CLIFF_STEP_OLD_TO
+	# `seat`: how much each texel lies beside some cliff's run (1) rather than past every run (0). A
+	# cliff's step opens into a slope past its own run only where no other cliff's run covers the
+	# texel: inside a chain each piece's neighbours no longer soften its step (before 0.1.7 they
+	# did, leaving a third of the terrace on the line and a tenth at the rock's foot).
+	var inside := PackedFloat32Array()
+	if seat:
+		inside.resize(n)
+		for c in cliffs:
+			var at: Vector2 = c[0]
+			var up: Vector2 = c[1]
+			var run := Vector2(-up.y, up.x)
+			var ci := int(floor((at.x - origin.x) / STEP))
+			var cj := int(floor((at.y - origin.y) / STEP))
+			if ci < -rad or cj < -rad or ci >= SIZE + rad or cj >= SIZE + rad:
+				continue
+			for j2 in range(maxi(cj - rad, 0), mini(cj + rad + 1, SIZE)):
+				for i2 in range(maxi(ci - rad, 0), mini(ci + rad + 1, SIZE)):
+					var rel := _centre(i2, j2) - at
+					# Within a run (a 4-tile segment), easing out over a tile past its end, so a gap (a
+					# blown-up cliff) still opens fully a tile in.
+					var ins := 1.0 - clampf(absf(rel.dot(run)) - 2.0, 0.0, 1.0)
+					var idx := j2 * SIZE + i2
+					if ins > inside[idx]:
+						inside[idx] = ins
 	for c in cliffs:
 		var at: Vector2 = c[0]
 		var up: Vector2 = c[1]
@@ -273,15 +330,21 @@ func _cliffs(raise: PackedFloat32Array) -> void:
 				# Sharp beside the rock; past its run (a gap where a cliff was blown up, or the end
 				# of a chain) the step opens into a slope, so no bare wall is left standing.
 				var open := clampf((along - 2.0) / GAP_SOFTEN, 0.0, 1.0)
-				var widen := open * GAP_SLOPE * 0.5
-				var k := smoothstep(CLIFF_STEP_FROM - widen, CLIFF_STEP_TO + widen, side)
-				var w := 1.0 / (1.0 + dd * dd * 0.25)
 				var idx := j2 * SIZE + i2
+				if seat:
+					open *= 1.0 - inside[idx]
+				var widen := open * GAP_SLOPE * 0.5
+				var k := smoothstep(step_from - widen, step_to + widen, side)
+				var w := 1.0 / (1.0 + dd * dd * 0.25)
 				wsum[idx] += w
 				ssum[idx] += w * k
 				var cv := 1.0 - smoothstep(0.0, CLIFF_END_RAMP, along - 2.0)
 				if cv > cover[idx]:
 					cover[idx] = cv
+				var reach := TINT_HIGH_REACH if side > 0.0 else TINT_LOW_REACH
+				var tint := (1.0 - smoothstep(TINT_NEAR, reach, dd)) * cv
+				if tint > near_out[idx]:
+					near_out[idx] = tint
 				if dd < near[idx]:
 					near[idx] = dd
 	# The near band's blended side, carried outwards from the nearest band texel.

@@ -123,6 +123,10 @@ func addon_start(a) -> void:
 		"section": "Terrain", "note": "How far from lakes and the sea the ground slopes down to the water's level."})
 	_values["cliff_height"] = s.add("cliff_height", "number", 2.2, "Cliff height", {"min": 0.0, "max": 8.0, "step": 0.5, "unit": "tiles",
 		"section": "Cliffs", "note": "How much higher the ground is on a cliff's high side. 0: cliffs on the hills as they are."})
+	_values["cliff_seat"] = s.add("cliff_seat", "bool", true, "Step on the cliff's line", {"section": "Cliffs",
+		"note": "The ground steps up right at the cliff's line, so the rock's whole face shows. Off: the step under the rock's front, as before 0.1.7 (a south-facing cliff's face half buried)."})
+	_values["cliff_ground"] = s.add("cliff_ground", "bool", true, "Bare ground by cliffs", {"section": "Cliffs",
+		"note": "The ground at a cliff's foot and along its top drawn as bare rock and dirt, as Factorio's cliffs' scree. Needs a Zenith that reads it (0.2.3); its own switch: --cliff-ground-tint=off."})
 	_values["responsive"] = s.add("responsive", "bool", true, "Hills arrive with the chunks", {"section": "Terrain",
 		"note": "Works out the hills at once when the view moves to new ground, ahead of the way it moves. Off: as before, once the chunks' reading settles (up to 8 s while moving)."})
 	_values["fade_in"] = s.add("fade_in", "number", 0.6, "Fade new hills in", {"min": 0.0, "max": 2.0, "step": 0.1, "unit": "s",
@@ -474,6 +478,10 @@ func _start_job(focus: Vector2, ahead: Vector2, urgent: bool) -> void:
 	j.detail = float(_values.get("detail", 1.0))
 	j.shore = float(_values.get("shore", 28.0))
 	j.cliff_height = float(_values.get("cliff_height", 2.2))
+	j.seat = bool(_values.get("cliff_seat", true))
+	j.near_cliffs = bool(_values.get("cliff_ground", true))
+	# Three channels only for a Zenith that reads them: an older one turned the image into one channel.
+	j.channels = int(api.terrain.channels()) if api.terrain.has_method("channels") else 2
 	j.layers = _layers
 	_layers = null  # the job's while it runs
 	# Shallow copies (a base's tens of thousands of buildings are gathered on the worker, not here):

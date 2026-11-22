@@ -37,6 +37,8 @@ On its page of the Add-ons menu:
 | Hills arrive with the chunks | on | Works out the hills at once when the view moves to new ground, ahead of the way it moves (off: as 0.1.5, once the chunks' reading settles) |
 | Fade new hills in | 0.6 s | New hills rise over this time instead of popping up (0: at once; needs a Zenith that knows `fade_in`) |
 | Cliff height | 2.2 tiles | How much higher a cliff's high side is (0: cliffs just sit on the hills) |
+| Step on the cliff's line | on | The ground steps up right at the cliff's line, so the rock's whole face shows (off: the step under the rock's front, as before 0.1.7) |
+| Bare ground by cliffs | on | The ground at a cliff's foot and along its top drawn as bare rock and dirt, as Factorio's scree (needs a Zenith that reads a third channel, `api.terrain.channels()`) |
 
 ## How it works
 
@@ -60,8 +62,13 @@ is copied across, and only the new strips are worked out:
   same height.
 - **Cliffs:** terraces. Near the cliffs the ground blends every cliff round it (which side it is on), so a chain
   of pieces makes one smooth edge; further out the high side stays high, so a ring of cliffs stands up as a
-  plateau, and past the end of a line the step ramps back down. The rock sits on the low ground and the high
-  ground stays level right up into it, so the rock's face is the drop (Cliff height, 2.2 tiles by default).
+  plateau, and past the end of a line the step ramps back down. The step is hard and on the cliff's line
+  (within 0.2 tile either side; on the 2-tile grid within a texel), so the ground on the low side is low
+  under the rock's whole face whichever way the cliff faces, and Zenith seats the rock in it: on the low
+  ground, grown with a terrace taller than its own height and never smaller than Factorio's, never under
+  the high ground (Cliff height, 2.2 tiles by default). A third channel says how near a cliff each spot is
+  (fully within 1.5 tiles of the rock, fading out 6 tiles out on the low side and 3.5 on the high), and
+  Zenith tints the ground there to bare rock and dirt.
 - **Water:** everything eases down to 0 near water, so lakes keep their level.
 - **Buildings:** the ground is levelled under each building, neighbours sharing one floor.
 - **Blown-up cliffs:** where a cliff is gone the step opens into a slope about 10 tiles wide.
@@ -88,8 +95,23 @@ than pop up.
   health bars, selection boxes, Alt-mode's screen icons, lamps' lights.
 - Off on space platforms.
 
+## Tests
+
+`tests/heights_test.gd` checks the cliffs' step against its table (where the ground stands across a
+straight cliff for each facing, with the step on the line and the old one), a gap opening into a
+slope, and the third channel. It needs no add-on API: run it with any Godot 4.4+ project, e.g. from
+Zenith's client folder, `godot --headless --path client -s <this folder>/tests/heights_test.gd`.
+
 ## Changes
 
+- **0.1.7:** cliffs seated in their terrace. The step moved from under the rock's front (-1.2 to -0.2
+  tiles onto the high side) onto the cliff's line (-0.2 to 0.2), and inside a chain the pieces no longer
+  soften each other's step (only a real end or a gap opens into a slope), so a south-facing cliff's face
+  is no longer buried to its column tops: the ground stood at 68% of the terrace where its tallest
+  columns are and 30% at its foot, now 8% and 0 (`tests/heights_test.gd`); with Zenith 0.2.3 the rock
+  also grows with a taller terrace. The old step behind the setting
+  *Step on the cliff's line*. And a third channel, how near a cliff, for Zenith's bare ground by cliffs
+  (*Bare ground by cliffs*; given only to a Zenith that reads it, `api.terrain.channels()`).
 - **0.1.6:** hills arrive with the chunks. A grid that had to move waited for the chunks' reading to
   go quiet, which never happened while the camera moved into new ground, so the new ground stayed
   flat up to 8 s and then the whole grid (all 590,000 texels of noise, on a low-priority thread
