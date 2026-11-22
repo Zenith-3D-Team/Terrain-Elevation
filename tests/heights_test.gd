@@ -260,5 +260,42 @@ func _init() -> void:
 	j4.near_cliffs = false
 	j4.run()
 	check(j4.image.get_pixel(i, k).b == 0.0, "Bare ground by cliffs off: blue 0")
+	_patch_test()
 	print("heights_test: %s" % ("PASS" if fails == 0 else "FAILS %d" % fails))
 	quit(1 if fails else 0)
+
+
+## Quick building updates (0.1.9): a patch over the last field gives what working it all out gives,
+## to the last bit, and a patch that changes no height sends nothing.
+func _patch_test() -> void:
+	var pads := [[Vector2(10.0, 12.0), Vector2(1.5, 1.5)], [Vector2(40.0, -30.0), Vector2(0.5, 0.5)],
+		[Vector2(13.0, 12.0), Vector2(1.5, 1.5)]]
+	var a := Heights.new()
+	a.origin = Vector2(-768.0, -768.0)
+	a.channels = 3
+	a.pads = pads.duplicate()
+	a.run()
+	var more := pads.duplicate()
+	more.append([Vector2(16.0, 13.0), Vector2(2.5, 2.5)])
+	var b := Heights.new()
+	b.origin = a.origin
+	b.channels = 3
+	b.pads = more
+	b.layers = a.layers
+	b.patch_rects = [Rect2(Vector2(0.0, 0.0), Vector2(32.0, 32.0)).grow(10.5)]
+	b.run()
+	var whole := Heights.new()
+	whole.origin = a.origin
+	whole.channels = 3
+	whole.pads = more
+	whole.run()
+	check(b.patched > 0 and b.image != null and b.image.get_data() == whole.image.get_data(),
+		"a patch is the whole field's heights: %d texels, %s" % [b.patched, ", ".join(b.redone)])
+	var c := Heights.new()
+	c.origin = a.origin
+	c.channels = 3
+	c.pads = more
+	c.layers = b.layers
+	c.patch_rects = [Rect2(Vector2(-64.0, -64.0), Vector2(32.0, 32.0))]
+	c.run()
+	check(c.unchanged and c.image == null, "a patch that changes nothing sends nothing")

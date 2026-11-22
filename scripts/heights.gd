@@ -98,6 +98,10 @@ var cliffs_sig := PackedInt64Array()
 var wet_sig := PackedInt64Array()
 ## The last field's layers (null: none yet). Owned by this job while it runs.
 var layers: Layers
+## World rects (tiles) where only buildings changed since the last field (main.gd, "Quick building
+## updates"): with everything else as the last field had it, only the pads inside them are worked
+## out again, over the last field's output (empty: the whole field, as before).
+var patch_rects: Array = []
 
 # Out:
 var image: Image
@@ -107,6 +111,10 @@ var millis := 0
 var lift := Vector2.ZERO
 ## The stages worked out for this field ("hills", "cliffs", "water", "ground", "buildings").
 var redone := PackedStringArray()
+## A patch (patch_rects) that left every height as it was: `image` is null, nothing to send.
+var unchanged := false
+## Texels a patch worked out again (0: the whole field).
+var patched := 0
 
 
 ## A field's stages, kept with what each was worked out from.
@@ -123,6 +131,12 @@ class Layers:
 	var ground := PackedFloat32Array()  # the hills after the shores and edges (green, before the pads)
 	var full := PackedFloat32Array()  # ground + raise (red, before the pads)
 	var lift := Vector2.ZERO  # lowest and highest of ground and full
+	# The last field's output, for a patch (patch_rects) to build on: red and green after the pads,
+	# the image's floats, and what they were made from (out_key; empty: none kept).
+	var out_key: Array = []
+	var out_full := PackedFloat32Array()
+	var out_ground := PackedFloat32Array()
+	var out_data := PackedFloat32Array()
 
 
 func run() -> void:
@@ -177,6 +191,12 @@ func run() -> void:
 		l.lift = _range_of(h, sum) if with_cliffs else _range_of(h, PackedFloat32Array())
 		l.base_key = base_key
 		redone.append("ground")
+	var out_key := [base_key, channels, near_cliffs]
+	if not patch_rects.is_empty() and redone.is_empty() and l.out_key == out_key and l.out_data.size() == n * channels:
+		lift = l.lift
+		_patch(l)
+		millis = Time.get_ticks_msec() - t0
+		return
 	var full := l.full
 	var h := l.ground
 	if not pads.is_empty():
@@ -196,6 +216,7 @@ func run() -> void:
 			if not tint.is_empty():
 				rgb[idx * 3 + 2] = tint[idx]
 		image = Image.create_from_data(SIZE, SIZE, false, Image.FORMAT_RGBF, rgb.to_byte_array())
+		_keep_out(l, out_key, full, h, rgb)
 	else:
 		var rg := PackedFloat32Array()
 		rg.resize(n * 2)
@@ -203,6 +224,7 @@ func run() -> void:
 			rg[idx * 2] = full[idx]
 			rg[idx * 2 + 1] = h[idx]
 		image = Image.create_from_data(SIZE, SIZE, false, Image.FORMAT_RGF, rg.to_byte_array())
+		_keep_out(l, out_key, full, h, rg)
 	millis = Time.get_ticks_msec() - t0
 
 
@@ -532,6 +554,122 @@ func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array) -> void:
 		var v := lerpf(val[idx], soft[idx], t)
 		v *= 1.0 - smoothstep(CLIFF_REACH * 0.6, CLIFF_REACH, tiles)
 		raise[idx] = cliff_height * v
+
+
+## The output kept for the next patch (the arrays never changed in place after: a patch copies them).
+static func _keep_out(l: Layers, key: Array, full: PackedFloat32Array, h: PackedFloat32Array, data: PackedFloat32Array) -> void:
+	l.out_key = key
+	l.out_full = full
+	l.out_ground = h
+	l.out_data = data
+
+
+## Only the buildings in `patch_rects` changed: the field's 16-texel blocks those touch are worked
+## out again over the last output, each from the ground before the pads and every pad reaching into
+## it, in the pads' own order, so a patched texel is what working out the whole field gives, to the
+## last bit. Nothing changed: `unchanged`, no image.
+func _patch(l: Layers) -> void:
+	const B := 16
+	var blocks: int = SIZE / B
+	var dirty := {}  # block index -> pads reaching into it
+	for r in patch_rects:
+		var rect: Rect2 = r
+		var b0 := Vector2i(clampi(int(floor((rect.position.x - origin.x) / STEP)) / B, 0, blocks - 1),
+			clampi(int(floor((rect.position.y - origin.y) / STEP)) / B, 0, blocks - 1))
+		var b1 := Vector2i(clampi(int(floor((rect.end.x - origin.x) / STEP)) / B, 0, blocks - 1),
+			clampi(int(floor((rect.end.y - origin.y) / STEP)) / B, 0, blocks - 1))
+		if rect.end.x < origin.x or rect.end.y < origin.y or rect.position.x > origin.x + SIZE * STEP or rect.position.y > origin.y + SIZE * STEP:
+			continue
+		for by in range(b0.y, b1.y + 1):
+			for bx in range(b0.x, b1.x + 1):
+				if not dirty.has(by * blocks + bx):
+					dirty[by * blocks + bx] = []
+	if dirty.is_empty():
+		unchanged = true
+		return
+	# Each pad into the dirty blocks it reaches.
+	for k in pads.size():
+		var at: Vector2 = pads[k][0]
+		var reach: Vector2 = pads[k][1] + Vector2(PAD_MARGIN, PAD_MARGIN)
+		var i0 := maxi(int(floor((at.x - reach.x - origin.x) / STEP)), 0)
+		var i1 := mini(int(floor((at.x + reach.x - origin.x) / STEP)), SIZE - 1)
+		var j0 := maxi(int(floor((at.y - reach.y - origin.y) / STEP)), 0)
+		var j1 := mini(int(floor((at.y + reach.y - origin.y) / STEP)), SIZE - 1)
+		if i1 < i0 or j1 < j0:
+			continue
+		for by in range(j0 / B, j1 / B + 1):
+			for bx in range(i0 / B, i1 / B + 1):
+				var key := by * blocks + bx
+				if dirty.has(key):
+					dirty[key].append(k)
+	var full := l.out_full.duplicate()
+	var h := l.out_ground.duplicate()
+	var data := l.out_data.duplicate()
+	var any := false
+	for key in dirty:
+		var win := Rect2i((key % blocks) * B, (key / blocks) * B, B, B)
+		var list: Array = dirty[key]
+		any = _pads_window(l.full, full, list, win) or any
+		any = _pads_window(l.ground, h, list, win) or any
+		patched += B * B
+	if not any:
+		unchanged = true
+		return
+	for key in dirty:  # (the blue, how near a cliff, is the pads' to keep)
+		var bx: int = (key % blocks) * B
+		var by: int = (key / blocks) * B
+		for j in range(by, by + B):
+			for i in range(bx, bx + B):
+				var idx := j * SIZE + i
+				data[idx * channels] = full[idx]
+				data[idx * channels + 1] = h[idx]
+	image = Image.create_from_data(SIZE, SIZE, false, Image.FORMAT_RGBF if channels >= 3 else Image.FORMAT_RGF, data.to_byte_array())
+	_keep_out(l, l.out_key, full, h, data)
+	redone.append("buildings (%d of %d blocks)" % [dirty.size(), blocks * blocks])
+
+
+## _pads for the texels of `win` alone, from `base` (the ground before the pads) into `out`, with the
+## pads `list` (indices into `pads`, in order): true when a texel's height changed.
+func _pads_window(base: PackedFloat32Array, out: PackedFloat32Array, list: Array, win: Rect2i) -> bool:
+	var w := win.size.x
+	var wsum := PackedFloat32Array()
+	wsum.resize(w * win.size.y)
+	var hsum := PackedFloat32Array()
+	hsum.resize(w * win.size.y)
+	for k in list:
+		var at: Vector2 = pads[k][0]
+		var half: Vector2 = pads[k][1]
+		var li := clampi(int(floor((at.x - origin.x) / STEP)), 0, SIZE - 1)
+		var lj := clampi(int(floor((at.y - origin.y) / STEP)), 0, SIZE - 1)
+		var level := base[lj * SIZE + li]
+		var reach := half + Vector2(PAD_MARGIN, PAD_MARGIN)
+		var i0 := maxi(int(floor((at.x - reach.x - origin.x) / STEP)), win.position.x)
+		var i1 := mini(int(floor((at.x + reach.x - origin.x) / STEP)), win.end.x - 1)
+		var j0 := maxi(int(floor((at.y - reach.y - origin.y) / STEP)), win.position.y)
+		var j1 := mini(int(floor((at.y + reach.y - origin.y) / STEP)), win.end.y - 1)
+		for j in range(j0, j1 + 1):
+			for i in range(i0, i1 + 1):
+				var c := _centre(i, j)
+				var o := Vector2(maxf(absf(c.x - at.x) - half.x, 0.0), maxf(absf(c.y - at.y) - half.y, 0.0)).length()
+				var wt := 1.0 - smoothstep(0.0, PAD_MARGIN, o)
+				if wt <= 0.0:
+					continue
+				var li2 := (j - win.position.y) * w + (i - win.position.x)
+				wsum[li2] += wt
+				hsum[li2] += wt * level
+	var changed := false
+	for j in range(win.position.y, win.end.y):
+		for i in range(win.position.x, win.end.x):
+			var idx := j * SIZE + i
+			var li2 := (j - win.position.y) * w + (i - win.position.x)
+			var v := base[idx]
+			var wt := wsum[li2]
+			if wt > 0.0:
+				v = lerpf(v, hsum[li2] / wt, minf(wt, 1.0))
+			if v != out[idx]:
+				out[idx] = v
+				changed = true
+	return changed
 
 
 ## Levels the ground under each building: its footprint at the height under its middle, blended

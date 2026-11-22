@@ -36,6 +36,8 @@ On its page of the Add-ons menu:
 | Level the ground under buildings | on | Flattens the hills under every building, belts, rails and pipes included, blending back over 4 tiles |
 | Hills arrive with the chunks | on | Works out the hills at once when the view moves to new ground, ahead of the way it moves (off: as 0.1.5, once the chunks' reading settles) |
 | Fade new hills in | 0.6 s | New hills rise over this time instead of popping up (0: at once; needs a Zenith that knows `fade_in`) |
+| Quick building updates | on | A building placed or removed redoes only the ground round it (unfaded), and nothing is sent to Zenith when no height changed. Off: the whole field again, faded in |
+| Calm redraws | on | Cliffs and water found while exploring are gathered into one new field once you stop (up to 15 s), not one every few seconds. Off: as before 0.1.9 |
 | Cliff height | 2.2 tiles | How much higher a cliff's high side is (0: cliffs just sit on the hills) |
 | Step on the cliff's line | on | The ground steps up right at the cliff's line, so the rock's whole face shows (off: the step under the rock's front, as before 0.1.7) |
 | Step follows the rock | on | The step follows each cliff's own rock (round its corners, to a chain's end), and only the cliff beside the ground decides which side of the step it is on (off: as 0.1.7, with a groove a tile or two in front of the rock and corners' steps off their rock) |
@@ -110,6 +112,13 @@ Zenith's client folder, `godot --headless --path client -s <this folder>/tests/h
 
 ## Changes
 
+- **0.1.9:** fewer whole fields. A Zenith play-test log showed the field worked out again 14 times in
+  one short session at the same place, each time a few buildings were placed or more cliffs read while
+  exploring (0.1-0.6 s on a worker each; 2-3 s on a 75,000-building base), and Zenith taking each new
+  field in. Now buildings alone redo only the field's 16-texel blocks round them (*Quick building
+  updates*; the same heights to the last bit, tested), sent without a fade, and not at all when no
+  height changed; cliffs and water found while moving wait until the view is still (*Calm redraws*).
+  Pairs with Zenith's `--ground-swap` fix (a new field no longer re-binds the height textures).
 - **0.1.8:** no groove at a cliff's foot. Every cliff decided which side of its step the ground was on
   as far as 24 tiles past the ends of its 4-tile run, so round a chain that turns (Factorio's cliffs
   wander, and every plateau has corners) the cliffs further along lifted the ground in front of a rock:

@@ -67,6 +67,19 @@ const CHUNKS_PER_FRAME_NEAR := 24
 const SETTLE_QUICK := 0.4
 const MAX_WAIT_QUICK := 2.0
 const MIN_GAP_QUICK := 1.5
+## "Calm redraws" (the setting `batch_changes`, on by default; off: as before 0.1.9): a change that
+## needs the whole field worked out again (cliffs, water, buildings far apart; half a second to
+## seconds on a worker, and Zenith taking the new field in) waits for a longer quiet moment, and not
+## while the focus moves (walking into new ground reads cliffs a few chunks at a time: each made a
+## new field). A move still starts at once.
+const SETTLE_CALM := 2.5
+const MAX_WAIT_CALM := 15.0
+const MIN_GAP_CALM := 8.0
+## Tiles a second above which the focus counts as moving.
+const MOVING := 4.0
+## Tiles round a chunk whose buildings changed that a patch redoes past its largest building
+## ("Quick building updates": heights.gd's patch_rects).
+const PATCH_PAD := 8.0
 
 var api
 
@@ -102,6 +115,8 @@ var _task := -1
 var _last_focus := Vector2.INF  # the focus a frame ago
 var _vel := Vector2.ZERO  # its movement, tiles a second, smoothed
 var _scanned := false  # a scan of the loaded chunks has ended since the game (or planet) began
+var _full := true  # a change since the last field needs it all worked out again
+var _pad_rects: Array = []  # world Rect2s where only buildings changed since the last field
 
 
 func addon_start(a) -> void:
@@ -135,6 +150,10 @@ func addon_start(a) -> void:
 		"section": "Terrain", "note": "New hills rise over this time instead of popping up. 0: at once, as before."})
 	_values["level_buildings"] = s.add("level_buildings", "bool", true, "Level the ground under buildings", {"section": "Terrain",
 		"note": "Flattens the hills under every building, belts, rails and pipes included, blending back into them around it."})
+	_values["patch_buildings"] = s.add("patch_buildings", "bool", true, "Quick building updates", {"section": "Terrain",
+		"note": "A building placed or removed redoes only the ground round it, and nothing is sent when no height changed. Off: the whole field again, faded in, as before 0.1.9."})
+	_values["batch_changes"] = s.add("batch_changes", "bool", true, "Calm redraws", {"section": "Terrain",
+		"note": "Cliffs and water found while exploring are gathered into one new field when you stop, not one every few seconds. Off: as before 0.1.9."})
 	s.changed.connect(_on_setting)
 	api.game_started.connect(_reset)
 	api.game_ended.connect(_reset)
@@ -183,14 +202,20 @@ func _forget_all() -> void:
 	_last_focus = Vector2.INF
 	_vel = Vector2.ZERO
 	_scanned = false
+	_pad_rects.clear()
 	_changed()
 
 
 ## Something the hills depend on changed: in chunk `c` (only counted inside the field's square,
-## where it shows), or a setting (no chunk).
-func _changed(c = null) -> void:
+## where it shows), or a setting (no chunk). `pads`: only the chunk's buildings changed, the ground
+## inside that world Rect2 is all they touch.
+func _changed(c = null, pads = null) -> void:
 	if c != null and _centre != Vector2.INF and not _area(_origin).has_point(Vector2(c) * 32.0):
 		return  # outside the field: read in by the field that reaches it
+	if pads is Rect2:
+		_pad_rects.append(pads)
+	else:
+		_full = true
 	if not _dirty:
 		_waited = 0.0
 	_dirty = true
@@ -239,11 +264,25 @@ func _process(delta: float) -> void:
 		return
 	# The chunks found are read first (they would change it again at once), then a quiet moment,
 	# and not sooner than MIN_GAP after the last; MAX_WAIT while the changes keep coming.
-	var settled := _queue_at >= _queue.size() and _quiet >= (SETTLE_QUICK if quick else SETTLE)
+	var settle := SETTLE_QUICK if quick else SETTLE
 	var max_wait := MAX_WAIT_QUICK if quick else MAX_WAIT
 	var min_gap := MIN_GAP_QUICK if quick else MIN_GAP
+	if not due and not _patch_only() and bool(_values.get("batch_changes", true)) and _centre != Vector2.INF:
+		# A whole new field for cliffs, water or many buildings: once things are calm.
+		if _vel.length() > MOVING and _waited < MAX_WAIT_CALM:
+			return
+		settle = SETTLE_CALM
+		max_wait = MAX_WAIT_CALM
+		min_gap = MIN_GAP_CALM
+	var settled := _queue_at >= _queue.size() and _quiet >= settle
 	if (settled or _waited >= max_wait) and (_since >= min_gap or _centre == Vector2.INF):
 		_start_job(focus, ahead, false)
+
+
+## Whether only buildings changed since the last field, and a patch may redo just round them.
+func _patch_only() -> bool:
+	return (not _full and not _pad_rects.is_empty() and bool(_values.get("patch_buildings", true))
+		and bool(_values.get("level_buildings", true)))
 
 
 ## The focus's movement, smoothed over about a third of a second (a jump resets it).
@@ -392,7 +431,7 @@ func _read_some() -> void:
 		_keep(_cliffs, _cliff_sigs, c, found, _sig(found))
 		if api.terrain.has_method("buildings_in_chunk"):
 			var pads: Array = api.terrain.buildings_in_chunk(c)
-			_keep(_pads, _pad_sigs, c, pads, _sig(pads))
+			_keep(_pads, _pad_sigs, c, pads, _sig(pads), true)
 	if _queue_at >= _queue.size():
 		_queue.clear()
 		_queue_at = 0
@@ -401,16 +440,25 @@ func _read_some() -> void:
 ## What a chunk holds of one kind, kept when it changed: a change is a different signature (the
 ## same items in another order are no change, and keep the order first read, so the field made
 ## from them stays the same to the last bit).
-func _keep(lists: Dictionary, sigs: Dictionary, c: Vector2i, value, sig: Array) -> void:
+func _keep(lists: Dictionary, sigs: Dictionary, c: Vector2i, value, sig: Array, pads := false) -> void:
 	if sig == sigs.get(c, NO_SIG):
 		return
+	var rect = null
+	if pads:
+		# The ground the chunk's buildings, before and after, can reach.
+		var most := 0.0
+		for list in [lists.get(c, []), value]:
+			for p in list:
+				var half: Vector2 = p[1]
+				most = maxf(most, maxf(half.x, half.y))
+		rect = Rect2(Vector2(c) * 32.0, Vector2(32.0, 32.0)).grow(most + PATCH_PAD)
 	if sig == NO_SIG:
 		lists.erase(c)
 		sigs.erase(c)
 	else:
 		lists[c] = value
 		sigs[c] = sig
-	_changed(c)
+	_changed(c, rect)
 
 
 ## A list's signature, whatever its order: its length, the sum and the xor of its items' hashes.
@@ -487,6 +535,10 @@ func _start_job(focus: Vector2, ahead: Vector2, urgent: bool) -> void:
 	j.channels = int(api.terrain.channels()) if api.terrain.has_method("channels") else 2
 	j.layers = _layers
 	_layers = null  # the job's while it runs
+	if j.origin == _origin and _patch_only():
+		j.patch_rects = _pad_rects.duplicate()
+	_full = false
+	_pad_rects.clear()
 	# Shallow copies (a base's tens of thousands of buildings are gathered on the worker, not here):
 	# a chunk's list is only ever replaced here, never changed in place.
 	var inputs := [_wet.duplicate(), _wet_sigs.duplicate(), _cliffs.duplicate(), _cliff_sigs.duplicate(),
@@ -535,12 +587,14 @@ func _finish_job() -> void:
 	_job = null
 	_task = -1
 	_layers = j.layers
+	if j.unchanged:
+		return  # buildings changed, no height did: nothing to send
 	if j.image != null and api.in_game() and bool(_values.get("enabled", true)) and not api.world.on_platform():
 		# Zenith 0.2.x reads the field's range from here instead of measuring every texel again.
 		j.image.set_meta(&"lift_range", j.lift)
 		# And (a newer one still) fades it in over the last, so new hills rise instead of popping up.
 		var fade := float(_values.get("fade_in", 0.6))
-		if fade > 0.0:
+		if fade > 0.0 and j.patched == 0:  # a patch is a few small spots: no fade (one upload, not two)
 			j.image.set_meta(&"fade_in", fade)
 		api.terrain.set_heights(j.image, j.origin, Heights.STEP)
 		api.note("hills drawn round %s: %d cliffs, %d chunks with water, %d buildings; %s worked out, %d ms" % [
