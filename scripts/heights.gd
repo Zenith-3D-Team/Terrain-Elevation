@@ -101,11 +101,15 @@ func run() -> void:
 	var l := layers
 	var hills_key := [origin, noise_seed, height, hill_size, detail]
 	if l.hills_key != hills_key or l.hills.size() != n:
-		l.hills = PackedFloat32Array()
-		l.hills.resize(n)
-		_hills(l.hills)
+		var moved: bool = l.hills.size() == n and l.hills_key.size() == 5 and l.hills_key.slice(1) == hills_key.slice(1)
+		if moved and _hills_moved(l, l.hills_key[0]):
+			redone.append("hills (moved)")
+		else:
+			l.hills = PackedFloat32Array()
+			l.hills.resize(n)
+			_hills_rows(l.hills, 0, SIZE, 0, SIZE)
+			redone.append("hills")
 		l.hills_key = hills_key
-		redone.append("hills")
 	var with_cliffs := cliff_height > 0.0 and not cliffs.is_empty()
 	var cliffs_key := [origin, cliff_height, cliffs_sig] if with_cliffs else []
 	if l.cliffs_key != cliffs_key or l.raise.size() != n:
@@ -128,13 +132,15 @@ func run() -> void:
 		if with_water and not l.water.is_empty():
 			_apply_shores(h, r, l.water)
 		_edges(h, r)
-		var sum := PackedFloat32Array()
-		sum.resize(n)
-		for idx in n:
-			sum[idx] = h[idx] + r[idx]
+		var sum := h  # no cliffs: the ground as it is (never changed in place: pads take copies)
+		if with_cliffs:
+			sum = PackedFloat32Array()
+			sum.resize(n)
+			for idx in n:
+				sum[idx] = h[idx] + r[idx]
 		l.ground = h
 		l.full = sum
-		l.lift = _range_of(h, sum)
+		l.lift = _range_of(h, sum) if with_cliffs else _range_of(h, PackedFloat32Array())
 		l.base_key = base_key
 		redone.append("ground")
 	var full := l.full
@@ -160,7 +166,8 @@ func _centre(i: int, j: int) -> Vector2:
 	return origin + Vector2(i + 0.5, j + 0.5) * STEP
 
 
-func _hills(h: PackedFloat32Array) -> void:
+## The hills' noise for texels i0..i1-1 of rows j0..j1-1 (into `h`, a whole field's array).
+func _hills_rows(h: PackedFloat32Array, i0: int, i1: int, j0: int, j1: int) -> void:
 	var big := FastNoiseLite.new()
 	big.noise_type = FastNoiseLite.TYPE_PERLIN
 	big.seed = noise_seed
@@ -174,9 +181,9 @@ func _hills(h: PackedFloat32Array) -> void:
 	small.frequency = 1.0 / 22.0
 	small.fractal_type = FastNoiseLite.FRACTAL_NONE
 	var bumps := detail * 0.15 * height
-	for j in SIZE:
+	for j in range(j0, j1):
 		var row := j * SIZE
-		for i in SIZE:
+		for i in range(i0, i1):
 			var p := _centre(i, j)
 			# Perlin fBm sits mostly within -0.6..0.6: spread to 0..1, then a little flatter
 			# in the valleys so there are open plains between the hills.
@@ -185,6 +192,46 @@ func _hills(h: PackedFloat32Array) -> void:
 			if bumps > 0.0:
 				v += bumps * small.get_noise_2d(p.x, p.y)
 			h[row + i] = v
+
+
+## The field moved (its corner from `old_origin` to `origin`, whole texels apart), the hills'
+## settings the same: the noise is the map's, so where the two squares overlap it is copied
+## across and only the strips that came into view are worked out (a field moved 256 tiles works
+## out a third of its texels, not all). The same values to the last bit as working it all out.
+## False when the squares don't overlap or aren't a whole number of texels apart.
+func _hills_moved(l: Layers, old_origin: Vector2) -> bool:
+	var shift := (origin - old_origin) / STEP
+	var dx := int(round(shift.x))
+	var dy := int(round(shift.y))
+	if not is_equal_approx(shift.x, float(dx)) or not is_equal_approx(shift.y, float(dy)):
+		return false
+	if absi(dx) >= SIZE or absi(dy) >= SIZE:
+		return false
+	var old := l.hills
+	var h := PackedFloat32Array()
+	h.resize(SIZE * SIZE)
+	# New texel (i, j) is old texel (i + dx, j + dy).
+	var i0 := maxi(0, -dx)  # the columns the old field has
+	var i1 := mini(SIZE, SIZE - dx)
+	for j in SIZE:
+		var oj := j + dy
+		if oj < 0 or oj >= SIZE:
+			continue
+		var row := j * SIZE
+		var orow := oj * SIZE
+		for i in range(i0, i1):
+			h[row + i] = old[orow + i + dx]
+	var j0 := maxi(0, -dy)  # the rows the old field has
+	var j1 := mini(SIZE, SIZE - dy)
+	# Whole new rows above and below the old square, then the new columns beside it.
+	_hills_rows(h, 0, SIZE, 0, j0)
+	_hills_rows(h, 0, SIZE, j1, SIZE)
+	if i0 > 0:
+		_hills_rows(h, 0, i0, j0, j1)
+	if i1 < SIZE:
+		_hills_rows(h, i1, SIZE, j0, j1)
+	l.hills = h
+	return true
 
 
 ## Terraces from the cliffs into `raise`. Near the cliffs (CLIFF_NEAR): every cliff splats which
@@ -440,12 +487,22 @@ static func _range_of(a: PackedFloat32Array, b: PackedFloat32Array) -> Vector2:
 	return Vector2(lo, hi)
 
 
+## Faded to 0 over the grid's last EDGE texels (only the border rows and columns are visited).
 func _edges(h: PackedFloat32Array, r: PackedFloat32Array) -> void:
 	for j in SIZE:
 		var fj := minf(j, SIZE - 1 - j)
-		for i in SIZE:
-			var f := minf(minf(i, SIZE - 1 - i), fj)
-			if f < EDGE:
-				var k := smoothstep(0.0, float(EDGE), f)
-				h[j * SIZE + i] *= k
-				r[j * SIZE + i] *= k
+		var row := j * SIZE
+		if fj < EDGE:
+			for i in SIZE:
+				_edge_texel(h, r, row + i, minf(minf(i, SIZE - 1 - i), fj))
+		else:
+			for i in EDGE:
+				_edge_texel(h, r, row + i, float(i))
+				_edge_texel(h, r, row + SIZE - 1 - i, float(i))
+
+
+static func _edge_texel(h: PackedFloat32Array, r: PackedFloat32Array, idx: int, f: float) -> void:
+	if f < EDGE:
+		var k := smoothstep(0.0, float(EDGE), f)
+		h[idx] *= k
+		r[idx] *= k

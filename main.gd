@@ -6,7 +6,8 @@ extends Node
 ##
 ## This script gathers what the heights depend on from the client's world, a few chunks a frame
 ## (each chunk's water, cliffs and buildings, kept once read), and when that or the settings change
-## it has scripts/heights.gd work out a new field on a worker thread and hands it to Zenith.
+## it has scripts/heights.gd work out a new field on a worker thread and hands it to Zenith; a
+## field that must move (new ground coming into view) starts at once, ahead of the camera (0.1.6).
 ##
 ## Zenith draws a chunk again for many reasons (a building placed or turned next to it, the bridge
 ## sending it again to heal losses, a model finishing loading) and keeps its records in the order
@@ -42,6 +43,31 @@ const KEEP_CHUNKS := 6000
 ## The signature of nothing (_sig of an empty list).
 const NO_SIG := [0, 0, 0]
 
+## "Hills arrive with the chunks" (the setting `responsive`, on by default; off: as before):
+## A field that must move (the focus far from its middle, or about to be: see AHEAD) starts at
+## once, not after the chunks' reading settles (while walking into new ground it never settled,
+## so a moved field waited MAX_WAIT, 8 s, and the new ground showed flat all that time), as a
+## high-priority job, centred ahead of the focus's movement.
+## Seconds of the focus's movement the field is placed ahead by, and prefetched for: a field is
+## started once the focus will be RECENTRE from the middle that soon.
+const LEAD := 2.5
+## Tiles at most the field's middle is put ahead of the focus.
+const AHEAD_MAX := 192.0
+## A jump further than this (tiles) in a frame is a teleport or a remote view, not movement.
+const JUMP := 96.0
+## The first field (none shown) waits for the chunks this many rings round the focus to be read
+## (their water, cliffs and buildings, so the near ground doesn't change again a moment later),
+## FIRST_WAIT seconds at most.
+const NEAR_RINGS := 6
+const FIRST_WAIT := 1.0
+## Reading while chunks that near are unread: more chunks and main-thread time a frame.
+const READ_USEC_NEAR := 3000
+const CHUNKS_PER_FRAME_NEAR := 24
+## Changes inside the field (chunks read, buildings placed) wait less.
+const SETTLE_QUICK := 0.4
+const MAX_WAIT_QUICK := 2.0
+const MIN_GAP_QUICK := 1.5
+
 var api
 
 var _values := {}
@@ -73,6 +99,9 @@ var _origin := Vector2.ZERO  # and its first texel's corner
 var _layers: Heights.Layers  # the last field's stages, for the next (heights.gd)
 var _job: Heights
 var _task := -1
+var _last_focus := Vector2.INF  # the focus a frame ago
+var _vel := Vector2.ZERO  # its movement, tiles a second, smoothed
+var _scanned := false  # a scan of the loaded chunks has ended since the game (or planet) began
 
 
 func addon_start(a) -> void:
@@ -94,6 +123,10 @@ func addon_start(a) -> void:
 		"section": "Terrain", "note": "How far from lakes and the sea the ground slopes down to the water's level."})
 	_values["cliff_height"] = s.add("cliff_height", "number", 2.2, "Cliff height", {"min": 0.0, "max": 8.0, "step": 0.5, "unit": "tiles",
 		"section": "Cliffs", "note": "How much higher the ground is on a cliff's high side. 0: cliffs on the hills as they are."})
+	_values["responsive"] = s.add("responsive", "bool", true, "Hills arrive with the chunks", {"section": "Terrain",
+		"note": "Works out the hills at once when the view moves to new ground, ahead of the way it moves. Off: as before, once the chunks' reading settles (up to 8 s while moving)."})
+	_values["fade_in"] = s.add("fade_in", "number", 0.6, "Fade new hills in", {"min": 0.0, "max": 2.0, "step": 0.1, "unit": "s",
+		"section": "Terrain", "note": "New hills rise over this time instead of popping up. 0: at once, as before."})
 	_values["level_buildings"] = s.add("level_buildings", "bool", true, "Level the ground under buildings", {"section": "Terrain",
 		"note": "Flattens the hills under every building, belts, rails and pipes included, blending back into them around it."})
 	s.changed.connect(_on_setting)
@@ -141,6 +174,9 @@ func _forget_all() -> void:
 	_layers = null
 	_centre = Vector2.INF
 	_since = MIN_GAP
+	_last_focus = Vector2.INF
+	_vel = Vector2.ZERO
+	_scanned = false
 	_changed()
 
 
@@ -177,7 +213,11 @@ func _process(delta: float) -> void:
 	_quiet += delta
 	_since += delta
 	var focus: Vector2 = api.world.focus()
-	if _centre == Vector2.INF or focus.distance_to(_centre) > RECENTRE:
+	var quick := bool(_values.get("responsive", true))
+	_track(focus, delta)
+	var ahead := _ahead(focus) if quick else focus
+	var due := _move_due(focus, ahead)
+	if due:
 		if not _dirty:
 			_waited = 0.0
 		_dirty = true
@@ -185,11 +225,50 @@ func _process(delta: float) -> void:
 		_waited += delta
 	if not _dirty or _job != null:
 		return
+	if quick and due:
+		# The field must move: at once (the first one once the near chunks are read).
+		if _centre == Vector2.INF and _near_unread(_focus_chunk()) and _waited < FIRST_WAIT:
+			return
+		_start_job(focus, ahead, true)
+		return
 	# The chunks found are read first (they would change it again at once), then a quiet moment,
 	# and not sooner than MIN_GAP after the last; MAX_WAIT while the changes keep coming.
-	var settled := _queue_at >= _queue.size() and _quiet >= SETTLE
-	if (settled or _waited >= MAX_WAIT) and (_since >= MIN_GAP or _centre == Vector2.INF):
-		_start_job(focus)
+	var settled := _queue_at >= _queue.size() and _quiet >= (SETTLE_QUICK if quick else SETTLE)
+	var max_wait := MAX_WAIT_QUICK if quick else MAX_WAIT
+	var min_gap := MIN_GAP_QUICK if quick else MIN_GAP
+	if (settled or _waited >= max_wait) and (_since >= min_gap or _centre == Vector2.INF):
+		_start_job(focus, ahead, false)
+
+
+## The focus's movement, smoothed over about a third of a second (a jump resets it).
+func _track(focus: Vector2, delta: float) -> void:
+	if _last_focus == Vector2.INF or delta <= 0.0 or focus.distance_to(_last_focus) > JUMP:
+		_vel = Vector2.ZERO
+	else:
+		_vel = _vel.lerp((focus - _last_focus) / delta, 1.0 - exp(-delta * 3.0))
+	_last_focus = focus
+
+
+## Where the focus will be LEAD seconds on (AHEAD_MAX tiles at most).
+func _ahead(focus: Vector2) -> Vector2:
+	return focus + (_vel * LEAD).limit_length(AHEAD_MAX)
+
+
+## Whether the field must move: none yet, the focus far from its middle, or (`ahead`) soon to be.
+func _move_due(focus: Vector2, ahead: Vector2) -> bool:
+	if _centre == Vector2.INF:
+		return true
+	return focus.distance_to(_centre) > RECENTRE or ahead.distance_to(_centre) > RECENTRE
+
+
+## Whether chunks within NEAR_RINGS of `focus` are still to be read (or no scan has ended yet).
+func _near_unread(focus: Vector2i) -> bool:
+	if not _scanned:
+		return true
+	if _queue_at >= _queue.size():
+		return false
+	var c: Vector2i = _queue[_queue_at]  # the queue is nearest first
+	return maxi(absi(c.x - focus.x), absi(c.y - focus.y)) <= NEAR_RINGS
 
 
 ## A scan starts: the chunks loaded now, looked at a slice a frame (_scan_some), and the chunks
@@ -249,6 +328,7 @@ func _scan_some() -> void:
 		_loaded[c] = true
 	_scan_list = []
 	_scan_at = 0
+	_scanned = true
 	if _read.size() > KEEP_CHUNKS:
 		_drop_far(focus)
 
@@ -277,8 +357,13 @@ func _drop_far(focus: Vector2i) -> void:
 func _read_some() -> void:
 	var t0 := Time.get_ticks_usec()
 	var n := 0
-	while n < CHUNKS_PER_FRAME and _queue_at < _queue.size():
-		if n > 0 and Time.get_ticks_usec() - t0 > READ_USEC:
+	var most := CHUNKS_PER_FRAME
+	var usec := READ_USEC
+	if bool(_values.get("responsive", true)) and _near_unread(_focus_chunk()):
+		most = CHUNKS_PER_FRAME_NEAR
+		usec = READ_USEC_NEAR
+	while n < most and _queue_at < _queue.size():
+		if n > 0 and Time.get_ticks_usec() - t0 > usec:
 			break
 		var c: Vector2i = _queue[_queue_at]
 		_queue_at += 1
@@ -370,16 +455,19 @@ static func _area(origin: Vector2) -> Rect2:
 	return Rect2(origin - Vector2(64.0, 64.0), Vector2(span + 128.0, span + 128.0))
 
 
-func _start_job(focus: Vector2) -> void:
+## `ahead`: where the focus is heading (the focus itself unless `responsive`); `urgent`: the field
+## must move, so the job goes ahead of the pool's long low-priority ones.
+func _start_job(focus: Vector2, ahead: Vector2, urgent: bool) -> void:
 	var span := Heights.SIZE * Heights.STEP
 	var j := Heights.new()
 	# The field keeps its place while the focus stays near its middle (a change to the ground then
-	# redoes only what it touches); else its corner on a 64-tile step round the focus, so the hills
-	# under a spot stay put as the grid moves.
-	if _centre != Vector2.INF and focus.distance_to(_centre) <= RECENTRE:
+	# redoes only what it touches); else its corner on a 64-tile step round where the focus is
+	# heading, so the hills under a spot stay put as the grid moves (and, the step whole texels,
+	# the hills' noise where the squares overlap is copied, not worked out again).
+	if not _move_due(focus, ahead):
 		j.origin = _origin
 	else:
-		j.origin = ((focus - Vector2(span, span) * 0.5) / 64.0).floor() * 64.0
+		j.origin = ((ahead - Vector2(span, span) * 0.5) / 64.0).floor() * 64.0
 	j.noise_seed = _seed
 	j.height = float(_values.get("height", 6.0))
 	j.hill_size = float(_values.get("hill_size", 192.0))
@@ -398,7 +486,7 @@ func _start_job(focus: Vector2) -> void:
 	_dirty = false
 	_waited = 0.0
 	_since = 0.0
-	_task = WorkerThreadPool.add_task(_gather_and_run.bind(j, inputs), false, "Terrain Elevation heights")
+	_task = WorkerThreadPool.add_task(_gather_and_run.bind(j, inputs), urgent, "Terrain Elevation heights")
 
 
 ## On the worker: the field's inputs from the chunks in its square (and what its cliffs and water
@@ -439,6 +527,10 @@ func _finish_job() -> void:
 	if j.image != null and api.in_game() and bool(_values.get("enabled", true)) and not api.world.on_platform():
 		# Zenith 0.2.x reads the field's range from here instead of measuring every texel again.
 		j.image.set_meta(&"lift_range", j.lift)
+		# And (a newer one still) fades it in over the last, so new hills rise instead of popping up.
+		var fade := float(_values.get("fade_in", 0.6))
+		if fade > 0.0:
+			j.image.set_meta(&"fade_in", fade)
 		api.terrain.set_heights(j.image, j.origin, Heights.STEP)
 		api.note("hills drawn round %s: %d cliffs, %d chunks with water, %d buildings; %s worked out, %d ms" % [
 			str(_centre), j.cliffs.size(), j.wet_chunks.size(), j.pads.size(),

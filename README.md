@@ -34,6 +34,8 @@ On its page of the Add-ons menu:
 | Small bumps | 1.0 | Little rises and dips on top |
 | Flat ground by water | 28 tiles | How far from water the ground slopes down to the water's level |
 | Level the ground under buildings | on | Flattens the hills under every building, belts, rails and pipes included, blending back over 4 tiles |
+| Hills arrive with the chunks | on | Works out the hills at once when the view moves to new ground, ahead of the way it moves (off: as 0.1.5, once the chunks' reading settles) |
+| Fade new hills in | 0.6 s | New hills rise over this time instead of popping up (0: at once; needs a Zenith that knows `fade_in`) |
 | Cliff height | 2.2 tiles | How much higher a cliff's high side is (0: cliffs just sit on the hills) |
 
 ## How it works
@@ -46,7 +48,13 @@ only inside the field's square. When that or a setting changes, or the camera mo
 have been quiet for 0.8 s (at most 8 s, and at least 3 s after the last field),
 `scripts/heights.gd` works out a new height field on a worker thread: a grid of 768 x 768 heights,
 2 tiles apart, round the camera's focus (1,536 tiles across). The grid keeps its place until the
-camera is 256 tiles from its middle:
+camera is 256 tiles from its middle. With "Hills arrive with the chunks" (the default) a grid that
+must move doesn't wait for quiet: it starts at once as a high-priority job, centred up to 192 tiles
+ahead of where the camera is heading (2.5 s of its movement) and started as soon as the camera will
+be 256 tiles out that soon; the first one waits only for the chunks within 6 rings of the camera
+(read faster meanwhile, 1 s at most); other changes wait 0.4 s of quiet (at most 2 s, at least
+1.5 s after the last). When the grid moves, the hills' noise where the old and new squares overlap
+is copied across, and only the new strips are worked out:
 
 - **Hills:** fractal noise over the map, seeded by the save and planet, so a spot always has the
   same height.
@@ -66,19 +74,30 @@ terraces (about 0.5 s). The field is the same, to the bit, as one worked out afr
 
 It hands the grid to Zenith with `api.terrain.set_heights`, with its lowest and highest height (the
 image's `lift_range`, which a newer Zenith takes instead of measuring every texel again), and
-Zenith's shaders lift every vertex by it.
+Zenith's shaders lift every vertex by it. A newer Zenith also takes the image's `fade_in` and
+blends from the last field to the new one over that time (Fade new hills in), so hills rise rather
+than pop up.
 
 ## Known gaps
 
 - The hills don't come from Factorio's own elevation (the noise Factorio places water and cliffs
   by), so they don't follow the map's real shape; cliffs only get steps where they are.
-- When new water, cliffs or buildings load, the hills there change at once rather than blending.
+- When new water, cliffs or buildings load, the hills there change in a new field (faded in with a
+  newer Zenith); ground past the grid's 1,536 tiles is flat until the grid moves there.
 - Some things Zenith draws on the CPU still sit at the old height: the character's lights,
   health bars, selection boxes, Alt-mode's screen icons, lamps' lights.
 - Off on space platforms.
 
 ## Changes
 
+- **0.1.6:** hills arrive with the chunks. A grid that had to move waited for the chunks' reading to
+  go quiet, which never happened while the camera moved into new ground, so the new ground stayed
+  flat up to 8 s and then the whole grid (all 590,000 texels of noise, on a low-priority thread
+  behind Zenith's own jobs) was worked out again. Now it starts at once, at high priority, ahead of
+  the camera's movement; the noise of the overlap is copied, not worked out again; the ground
+  stage skips its sum and second range pass without cliffs and fades only the grid's border;
+  the first grid comes once the near chunks are read; new hills fade in (Zenith with `fade_in`).
+  Both behind settings (off: as 0.1.5).
 - **0.1.5:** much less work. 0.1.4 worked out the whole field again (0.6-0.8 s on a worker thread)
   every few seconds for as long as Zenith ran: whenever Zenith drew a chunk again (a building placed
   or turned nearby, the bridge resending a chunk) its records came back in another order, which
