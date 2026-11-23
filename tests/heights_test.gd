@@ -8,6 +8,7 @@ extends SceneTree
 
 const Heights := preload("../scripts/heights.gd")
 const Main := preload("../main.gd")
+const FieldCache := preload("../scripts/field_cache.gd")
 
 var fails := 0
 
@@ -261,6 +262,7 @@ func _init() -> void:
 	j4.run()
 	check(j4.image.get_pixel(i, k).b == 0.0, "Bare ground by cliffs off: blue 0")
 	_patch_test()
+	_cache_test()
 	print("heights_test: %s" % ("PASS" if fails == 0 else "FAILS %d" % fails))
 	quit(1 if fails else 0)
 
@@ -299,3 +301,52 @@ func _patch_test() -> void:
 	c.patch_rects = [Rect2(Vector2(-64.0, -64.0), Vector2(32.0, 32.0))]
 	c.run()
 	check(c.unchanged and c.image == null, "a patch that changes nothing sends nothing")
+
+
+## Kept fields (0.1.10): a field written to disk and read back shows the same image, and a field made
+## from its stages with the same inputs redoes nothing but the buildings and has the same key and image;
+## other settings aren't read back, and a copy without output keeps a later job from changing it.
+func _cache_test() -> void:
+	var dir := OS.get_user_data_dir().path_join("te-cache-test")
+	var cliffs := [[Vector2(0.0, 0.5), Main._high_side("west-to-east")], [Vector2(4.0, 0.5), Main._high_side("west-to-east")]]
+	var pads := [[Vector2(30.0, 40.0), Vector2(1.5, 1.5)]]
+	var a := Heights.new()
+	a.origin = Vector2(-768.0, -768.0)
+	a.channels = 3
+	a.cliffs = cliffs
+	a.cliffs_sig = PackedInt64Array([2, 11, 12])
+	a.pads = pads
+	a.pads_sig = PackedInt64Array([1, 5, 5])
+	a.run()
+	var settings := [1, 6.0, "same"]
+	var path := FieldCache.file_for(dir.path_join("map"), a.origin)
+	check(FieldCache.write(path, settings, a.origin, 3, a.field_key, a.layers.copy(true), dir, 1 << 30), "a field written")
+	check(FieldCache.nearest(dir.path_join("map"), a.origin + Vector2(700.0, 800.0), 256.0) == path, "found near its middle")
+	check(FieldCache.nearest(dir.path_join("map"), a.origin, 256.0) == "", "not found far from it")
+	var got := FieldCache.read(path, settings)
+	check(not got.is_empty() and got["image"].get_data() == a.image.get_data() and got["field_key"] == a.field_key,
+		"read back: the same image and key")
+	check(FieldCache.read(path, [1, 7.0, "same"]).is_empty(), "other settings: not read")
+	var b := Heights.new()
+	b.origin = a.origin
+	b.channels = 3
+	b.cliffs = cliffs
+	b.cliffs_sig = a.cliffs_sig
+	b.pads = pads
+	b.pads_sig = a.pads_sig
+	b.layers = got.get("layers")
+	b.run()
+	check(Array(b.redone) == ["buildings"] and b.field_key == a.field_key and b.image.get_data() == a.image.get_data(),
+		"from the kept stages only the buildings are redone, the same field: %s" % ", ".join(b.redone))
+	var kept := a.layers.copy(false)
+	var before := kept.hills.duplicate()
+	var c := Heights.new()
+	c.origin = a.origin + Vector2(128.0, 0.0)
+	c.layers = a.layers
+	c.run()
+	check(kept.hills == before and kept.out_data.is_empty(), "a kept copy isn't changed by the next field")
+	# A small cap drops the oldest.
+	FieldCache.prune(dir, 0)
+	check(not FileAccess.file_exists(path), "past the cap the oldest go")
+	DirAccess.remove_absolute(dir.path_join("map"))  # (empty folders, the test's own)
+	DirAccess.remove_absolute(dir)

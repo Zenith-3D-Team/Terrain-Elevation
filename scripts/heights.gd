@@ -115,6 +115,11 @@ var redone := PackedStringArray()
 var unchanged := false
 ## Texels a patch worked out again (0: the whole field).
 var patched := 0
+## The buildings' signature (main.gd's, whatever their order), beside out_key in field_key.
+var pads_sig := PackedInt64Array()
+## What the field was made from, all of it (set by run()): two fields with the same key are the same,
+## so main.gd doesn't send a field again that Zenith already shows (one kept on disk, 0.1.10).
+var field_key: Array = []
 
 
 ## A field's stages, kept with what each was worked out from.
@@ -137,6 +142,29 @@ class Layers:
 	var out_full := PackedFloat32Array()
 	var out_ground := PackedFloat32Array()
 	var out_data := PackedFloat32Array()
+
+	## A copy sharing the arrays (run() only ever puts new arrays in, never writes into kept ones), so
+	## another field's job can't change it: `with_out` false leaves the output out (about half the
+	## memory; a field made from it builds its output again).
+	func copy(with_out := true) -> Layers:
+		var c := Layers.new()
+		c.hills_key = hills_key
+		c.hills = hills
+		c.cliffs_key = cliffs_key
+		c.raise = raise
+		c.near = near
+		c.water_key = water_key
+		c.water = water
+		c.base_key = base_key
+		c.ground = ground
+		c.full = full
+		c.lift = lift
+		if with_out:
+			c.out_key = out_key
+			c.out_full = out_full
+			c.out_ground = out_ground
+			c.out_data = out_data
+		return c
 
 
 func run() -> void:
@@ -195,6 +223,7 @@ func run() -> void:
 	if not patch_rects.is_empty() and redone.is_empty() and l.out_key == out_key and l.out_data.size() == n * channels:
 		lift = l.lift
 		_patch(l)
+		field_key = [l.out_key, pads_sig]
 		millis = Time.get_ticks_msec() - t0
 		return
 	var full := l.full
@@ -225,6 +254,7 @@ func run() -> void:
 			rg[idx * 2 + 1] = h[idx]
 		image = Image.create_from_data(SIZE, SIZE, false, Image.FORMAT_RGF, rg.to_byte_array())
 		_keep_out(l, out_key, full, h, rg)
+	field_key = [out_key, pads_sig]
 	millis = Time.get_ticks_msec() - t0
 
 

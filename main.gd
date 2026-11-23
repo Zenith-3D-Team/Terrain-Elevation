@@ -19,6 +19,7 @@ extends Node
 ## change touches are worked out again (heights.gd's layers).
 
 const Heights := preload("scripts/heights.gd")
+const FieldCache := preload("scripts/field_cache.gd")
 
 ## Main-thread time a frame for reading chunks (µs): reading stops past it (one chunk at least),
 ## so the add-on never takes much of Zenith's frame from its own work (belts first).
@@ -80,6 +81,17 @@ const MOVING := 4.0
 ## Tiles round a chunk whose buildings changed that a patch redoes past its largest building
 ## ("Quick building updates": heights.gd's patch_rects).
 const PATCH_PAD := 8.0
+## "Keep places in memory" (the setting `memory_cache`, 0.1.10): the stages (heights.gd's Layers, about
+## 14 MB) of this many places the field was at before kept, so going back works out only what changed.
+const KEEP_PLACES := 3
+## "Keep hills on disk" (the setting `disk_cache`, 0.1.10; scripts/field_cache.gd): the field shown is
+## written at most this often (seconds) while it changes, and always when the field moves away, the
+## game ends or the add-on stops.
+const SAVE_EVERY := 60.0
+## A place's first field is written this soon (seconds) once shown.
+const SAVE_FIRST := 5.0
+## At a start, the first field waits this long at most for the kept one to be read (it shows at once).
+const CACHE_WAIT := 2.0
 
 var api
 
@@ -117,6 +129,18 @@ var _vel := Vector2.ZERO  # its movement, tiles a second, smoothed
 var _scanned := false  # a scan of the loaded chunks has ended since the game (or planet) began
 var _full := true  # a change since the last field needs it all worked out again
 var _pad_rects: Array = []  # world Rect2s where only buildings changed since the last field
+var _kept := {}  # Vector2 field corner -> Heights.Layers (copies without output): "Keep places in memory"
+var _kept_order: Array = []  # their corners, oldest first
+var _shown_key: Array = []  # what the field Zenith shows was made from (heights.gd's field_key)
+var _provisional := false  # the field shown is a kept one or the hills alone: redone once the near chunks are read
+var _unsaved := false  # the field shown changed since it was last written to disk
+var _save_since := 0.0  # seconds since it was
+var _saved_here := false  # a field at this place was written (then only every SAVE_EVERY)
+var _saves: Array = []  # fields waiting to be written: [path, settings, origin, channels, field_key, Layers]
+var _save_task := -1
+var _load_task := -1  # the kept field near the focus being read at a start
+var _load_out := {}
+var _load_wait := 0.0
 
 
 func addon_start(a) -> void:
@@ -154,6 +178,14 @@ func addon_start(a) -> void:
 		"note": "A building placed or removed redoes only the ground round it, and nothing is sent when no height changed. Off: the whole field again, faded in, as before 0.1.9."})
 	_values["batch_changes"] = s.add("batch_changes", "bool", true, "Calm redraws", {"section": "Terrain",
 		"note": "Cliffs and water found while exploring are gathered into one new field when you stop, not one every few seconds. Off: as before 0.1.9."})
+	_values["disk_cache"] = s.add("disk_cache", "bool", true, "Keep hills on disk", {"section": "Speed",
+		"note": "Finished hills are kept in Zenith's user data (addons-data/terrain-elevation/fields), so a start or a return to a place shows them at once, and only what changed there is worked out again. Off: as before 0.1.10."})
+	_values["disk_cache_mb"] = s.add("disk_cache_mb", "number", 512.0, "Disk space for hills", {"min": 64.0, "max": 4096.0, "step": 64.0, "unit": "MB",
+		"section": "Speed", "note": "The most the kept hills take on disk (about 10-20 MB a place); the oldest go first."})
+	_values["memory_cache"] = s.add("memory_cache", "bool", true, "Keep places in memory", {"section": "Speed",
+		"note": "The last few places' hills, cliffs and water kept in memory (about 14 MB each), so going back works out only what changed. Off: as before 0.1.10."})
+	_values["quick_start"] = s.add("quick_start", "bool", true, "Hills at once on start", {"section": "Speed",
+		"note": "With no hills kept for the place, the hills alone are drawn as soon as the game starts, and cliffs, water and buildings follow once the ground near you is read. Off: as before 0.1.10 (the first hills wait up to a second for it)."})
 	s.changed.connect(_on_setting)
 	api.game_started.connect(_reset)
 	api.game_ended.connect(_reset)
@@ -161,8 +193,19 @@ func addon_start(a) -> void:
 
 func addon_stop() -> void:
 	_wait_job()
+	_wait_load()
+	_save_field()
+	_flush_saves()
 	if api != null and api.get("terrain") != null:
 		api.terrain.clear()
+
+
+## Zenith quitting doesn't stop its add-ons first: the field shown written as the node leaves.
+func _notification(what: int) -> void:
+	if (what == NOTIFICATION_WM_CLOSE_REQUEST or what == NOTIFICATION_EXIT_TREE) and api != null:
+		_wait_job()
+		_save_field()
+		_flush_saves()
 
 
 func _on_setting(id: String, value) -> void:
@@ -171,6 +214,12 @@ func _on_setting(id: String, value) -> void:
 		if not bool(value):
 			api.terrain.clear()
 			_centre = Vector2.INF
+			_shown_key = []
+	if id == "memory_cache" and not bool(value):
+		_kept.clear()
+		_kept_order.clear()
+	if id.begins_with("disk_cache") or id == "memory_cache" or id == "quick_start":
+		return  # how fields are kept, not what they are
 	_changed()
 
 
@@ -179,9 +228,18 @@ func _reset() -> void:
 	_planet = ""
 
 
-## Everything read and worked out goes (a new game, another planet).
+## Everything read and worked out goes (a new game, another planet); the field shown is written to
+## disk first ("Keep hills on disk").
 func _forget_all() -> void:
 	_wait_job()
+	_wait_load()
+	_save_field()
+	_kept.clear()
+	_kept_order.clear()
+	_shown_key = []
+	_provisional = false
+	_unsaved = false
+	_saved_here = false
 	_read.clear()
 	_wet.clear()
 	_cliffs.clear()
@@ -224,10 +282,12 @@ func _changed(c = null, pads = null) -> void:
 
 func _process(delta: float) -> void:
 	_finish_job()
+	_save_some(delta)
 	if not api.in_game() or not bool(_values.get("enabled", true)) or api.world.on_platform():
 		if api.terrain.is_on():
 			api.terrain.clear()
 			_centre = Vector2.INF
+			_shown_key = []
 		return
 	var planet := str(api.world.planet())
 	if planet != _planet:
@@ -235,6 +295,8 @@ func _process(delta: float) -> void:
 		_forget_all()
 		_planet = planet
 		_seed = hash(str(api.storage.save_key()) + "/" + planet) & 0x7fffffff
+		_begin_load()
+	_finish_load()
 	_scan -= delta
 	if _scan <= 0.0 and _scan_at >= _scan_list.size():
 		_scan = SCAN_EVERY
@@ -256,6 +318,17 @@ func _process(delta: float) -> void:
 		_waited += delta
 	if not _dirty or _job != null:
 		return
+	if _load_task >= 0 and _centre == Vector2.INF:
+		# The kept field near the focus is being read: it shows at once when it is (CACHE_WAIT at most).
+		_load_wait += delta
+		if _load_wait < CACHE_WAIT:
+			return
+	if _centre == Vector2.INF and bool(_values.get("quick_start", true)):
+		# "Hills at once on start": the hills alone (and what's read so far), the rest once read.
+		var unread := _near_unread(_focus_chunk())
+		_start_job(focus, ahead, true)
+		_provisional = unread
+		return
 	if quick and due:
 		# The field must move: at once (the first one once the near chunks are read).
 		if _centre == Vector2.INF and _near_unread(_focus_chunk()) and _waited < FIRST_WAIT:
@@ -267,7 +340,12 @@ func _process(delta: float) -> void:
 	var settle := SETTLE_QUICK if quick else SETTLE
 	var max_wait := MAX_WAIT_QUICK if quick else MAX_WAIT
 	var min_gap := MIN_GAP_QUICK if quick else MIN_GAP
-	if not due and not _patch_only() and bool(_values.get("batch_changes", true)) and _centre != Vector2.INF:
+	if _provisional and not due:
+		# A kept field or the hills alone shown: the real one once the near ground is read.
+		if _near_unread(_focus_chunk()) and _waited < MAX_WAIT_CALM:
+			return
+		min_gap = 0.0
+	elif not due and not _patch_only() and bool(_values.get("batch_changes", true)) and _centre != Vector2.INF:
 		# A whole new field for cliffs, water or many buildings: once things are calm.
 		if _vel.length() > MOVING and _waited < MAX_WAIT_CALM:
 			return
@@ -533,16 +611,34 @@ func _start_job(focus: Vector2, ahead: Vector2, urgent: bool) -> void:
 	j.near_cliffs = bool(_values.get("cliff_ground", true))
 	# Three channels only for a Zenith that reads them: an older one turned the image into one channel.
 	j.channels = int(api.terrain.channels()) if api.terrain.has_method("channels") else 2
-	j.layers = _layers
+	if j.origin != _origin and _layers != null and _centre != Vector2.INF:
+		# The field moves: the place it leaves written to disk and kept in memory, and the place it goes
+		# to taken from memory or disk if it was there before (its stages reused where unchanged).
+		_save_field()
+		_keep_place(_origin, _layers)
+		_saved_here = false
+	var back = _kept.get(j.origin)
+	if back != null:
+		_kept.erase(j.origin)
+		_kept_order.erase(j.origin)
+		j.layers = back
+	else:
+		j.layers = _layers
+		if j.origin != _origin and bool(_values.get("disk_cache", true)) and _map_dir() != "":
+			var path := FieldCache.file_for(_map_dir(), j.origin)
+			if FileAccess.file_exists(path):
+				j.set_meta(&"disk", [path, _settings_key()])
 	_layers = null  # the job's while it runs
+	_provisional = false
 	if j.origin == _origin and _patch_only():
 		j.patch_rects = _pad_rects.duplicate()
 	_full = false
 	_pad_rects.clear()
 	# Shallow copies (a base's tens of thousands of buildings are gathered on the worker, not here):
 	# a chunk's list is only ever replaced here, never changed in place.
+	var level := bool(_values.get("level_buildings", true))
 	var inputs := [_wet.duplicate(), _wet_sigs.duplicate(), _cliffs.duplicate(), _cliff_sigs.duplicate(),
-		_pads.duplicate() if bool(_values.get("level_buildings", true)) else {}]
+		_pads.duplicate() if level else {}, _pad_sigs.duplicate() if level else {}]
 	_job = j
 	_origin = j.origin
 	_centre = j.origin + Vector2(span, span) * 0.5
@@ -573,9 +669,20 @@ static func _gather_and_run(j: Heights, inputs: Array) -> void:
 			_add_sig(cliff_sig, cliff_sigs[c])
 	j.wet_sig = PackedInt64Array(wet_sig)
 	j.cliffs_sig = PackedInt64Array(cliff_sig)
+	var pad_sigs: Dictionary = inputs[5]
+	var pad_sig := [0, 0, 0]
 	for c in pads:
 		if area.has_point(Vector2(c) * 32.0):
 			j.pads.append_array(pads[c])
+			_add_sig(pad_sig, pad_sigs[c])
+	j.pads_sig = PackedInt64Array(pad_sig)
+	if j.has_meta(&"disk"):
+		# The place was kept on disk: its stages, where made from what this field has, aren't redone.
+		var disk: Array = j.get_meta(&"disk")
+		var got := FieldCache.read(str(disk[0]), disk[1])
+		if not got.is_empty() and got["origin"] == j.origin:
+			j.layers = got["layers"]
+			j.redone.append("read from disk")
 	j.run()
 
 
@@ -589,7 +696,14 @@ func _finish_job() -> void:
 	_layers = j.layers
 	if j.unchanged:
 		return  # buildings changed, no height did: nothing to send
+	if j.image != null and not _shown_key.is_empty() and j.field_key == _shown_key:
+		api.note("hills round %s: as shown (kept), not sent again; %s, %d ms" % [str(_centre), ", ".join(j.redone), j.millis])
+		return
 	if j.image != null and api.in_game() and bool(_values.get("enabled", true)) and not api.world.on_platform():
+		_shown_key = j.field_key
+		_unsaved = true
+		if not _saved_here:
+			_save_since = 0.0  # a place's first: SAVE_FIRST after it shows
 		# Zenith 0.2.x reads the field's range from here instead of measuring every texel again.
 		j.image.set_meta(&"lift_range", j.lift)
 		# And (a newer one still) fades it in over the last, so new hills rise instead of popping up.
@@ -608,3 +722,145 @@ func _wait_job() -> void:
 		_layers = _job.layers
 		_job = null
 		_task = -1
+
+
+# --- Kept fields (0.1.10) ------------------------------------------------------------------------
+
+## What a kept field must have been made with to be shown (the stages' keys decide the rest).
+func _settings_key() -> Array:
+	var ch := int(api.terrain.channels()) if api.terrain.has_method("channels") else 2
+	return [_seed, float(_values.get("height", 6.0)), float(_values.get("hill_size", 192.0)),
+		float(_values.get("detail", 1.0)), float(_values.get("shore", 28.0)), float(_values.get("cliff_height", 2.2)),
+		bool(_values.get("cliff_seat", true)), bool(_values.get("cliff_trace", true)), bool(_values.get("cliff_ground", true)),
+		ch, bool(_values.get("level_buildings", true))]
+
+
+## This map's folder of kept fields ("" outside a game): by the save (or the server's address) and the
+## planet, as the hills' seed is.
+func _map_dir() -> String:
+	if _planet == "" or api.storage == null:
+		return ""
+	return _cache_root().path_join("%08x" % _seed)
+
+
+func _cache_root() -> String:
+	return str(api.storage.folder()).path_join("fields")
+
+
+## A place the field leaves, kept in memory (KEEP_PLACES at most, the oldest dropped).
+func _keep_place(origin: Vector2, l: Heights.Layers) -> void:
+	if not bool(_values.get("memory_cache", true)) or l == null or l.hills.is_empty():
+		return
+	if not _kept.has(origin):
+		_kept_order.append(origin)
+	_kept[origin] = l.copy(false)
+	while _kept_order.size() > KEEP_PLACES:
+		_kept.erase(_kept_order.pop_front())
+
+
+## A start: the kept field nearest the focus, if one is near enough to stay, read on a worker.
+func _begin_load() -> void:
+	if not bool(_values.get("disk_cache", true)) or _map_dir() == "" or not api.in_game():
+		return
+	var path := FieldCache.nearest(_map_dir(), api.world.focus(), RECENTRE)
+	if path == "":
+		return
+	_load_out = {}
+	_load_wait = 0.0
+	_load_task = WorkerThreadPool.add_task(_read_kept.bind(path, _settings_key(), _load_out), true,
+		"Terrain Elevation kept hills")
+
+
+## The kept field read: shown at once if no field is yet, then worked out again from today's ground.
+func _finish_load() -> void:
+	if _load_task < 0 or not WorkerThreadPool.is_task_completed(_load_task):
+		return
+	WorkerThreadPool.wait_for_task_completion(_load_task)
+	_load_task = -1
+	var got := _load_out
+	_load_out = {}
+	if got.is_empty() or _centre != Vector2.INF or _job != null:
+		return
+	var span := Heights.SIZE * Heights.STEP
+	var origin: Vector2 = got["origin"]
+	var centre := origin + Vector2(span, span) * 0.5
+	if api.world.focus().distance_to(centre) > RECENTRE:
+		return
+	var image: Image = got["image"]
+	image.set_meta(&"lift_range", got["lift"])
+	api.terrain.set_heights(image, origin, Heights.STEP)
+	_origin = origin
+	_centre = centre
+	_layers = got["layers"]
+	_shown_key = got["field_key"]
+	_provisional = true
+	_full = true
+	if not _dirty:
+		_waited = 0.0
+	_dirty = true
+	_since = 0.0
+	api.note("hills kept on disk drawn round %s; worked out again once the ground near is read" % str(centre))
+
+
+static func _read_kept(path: String, settings: Array, out: Dictionary) -> void:
+	FieldCache.read_into(path, settings, out)
+
+
+func _wait_load() -> void:
+	if _load_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_load_task)
+		_load_task = -1
+		_load_out = {}
+
+
+## The field shown queued to be written to disk, if it changed since it last was.
+func _save_field() -> void:
+	if not _unsaved or _provisional or _layers == null or _layers.out_data.is_empty() or _centre == Vector2.INF:
+		return  # (a field shown before the near ground was read isn't worth keeping)
+	_unsaved = false
+	_save_since = 0.0
+	_saved_here = true
+	if not bool(_values.get("disk_cache", true)) or _map_dir() == "":
+		return
+	var ch := _layers.out_data.size() / (Heights.SIZE * Heights.SIZE)
+	_saves.append([FieldCache.file_for(_map_dir(), _origin), _settings_key(), _origin, ch, _shown_key, _layers.copy(true)])
+	while _saves.size() > 3:
+		_saves.pop_front()
+
+
+## Every frame: the field written now and then while it changes, one write at a time on a worker.
+func _save_some(delta: float) -> void:
+	_save_since += delta
+	if _unsaved and _save_since >= (SAVE_EVERY if _saved_here else SAVE_FIRST) and _job == null:
+		_save_field()
+	if _save_task >= 0:
+		if not WorkerThreadPool.is_task_completed(_save_task):
+			return
+		WorkerThreadPool.wait_for_task_completion(_save_task)
+		_save_task = -1
+	if _saves.is_empty():
+		return
+	var s: Array = _saves.pop_front()
+	_save_task = WorkerThreadPool.add_task(_write_saved.bind(s, _cache_root(), _cap_bytes()), false,
+		"Terrain Elevation keeping hills")
+
+
+func _cap_bytes() -> int:
+	return int(float(_values.get("disk_cache_mb", 512.0)) * 1048576.0)
+
+
+static func _write_saved(s: Array, root: String, cap: int) -> void:
+	FieldCache.write(str(s[0]), s[1], s[2], int(s[3]), s[4], s[5], root, cap)
+
+
+## The writes waiting done now (the add-on stopping).
+func _flush_saves() -> void:
+	if _save_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_save_task)
+		_save_task = -1
+	if api == null or api.storage == null:
+		_saves.clear()
+		return
+	for s in _saves:
+		_write_saved(s, _cache_root(), _cap_bytes())
+	_saves.clear()

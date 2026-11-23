@@ -38,6 +38,10 @@ On its page of the Add-ons menu:
 | Fade new hills in | 0.6 s | New hills rise over this time instead of popping up (0: at once; needs a Zenith that knows `fade_in`) |
 | Quick building updates | on | A building placed or removed redoes only the ground round it (unfaded), and nothing is sent to Zenith when no height changed. Off: the whole field again, faded in |
 | Calm redraws | on | Cliffs and water found while exploring are gathered into one new field once you stop (up to 15 s), not one every few seconds. Off: as before 0.1.9 |
+| Keep hills on disk | on | Finished hills are kept in Zenith's user data, so a start or a return to a place shows them at once and only what changed is worked out again (off: as before 0.1.10) |
+| Disk space for hills | 512 MB | The most the kept hills take (about 10-20 MB a place); the oldest go first |
+| Keep places in memory | on | The last 3 places' hills, cliffs and water kept in memory (about 14 MB each), so going back redoes only what changed (off: as before 0.1.10) |
+| Hills at once on start | on | With nothing kept for the place, the hills alone show as soon as the game starts; cliffs, water and buildings follow once the ground near you is read (off: as before, the first hills wait up to a second) |
 | Cliff height | 2.2 tiles | How much higher a cliff's high side is (0: cliffs just sit on the hills) |
 | Step on the cliff's line | on | The ground steps up right at the cliff's line, so the rock's whole face shows (off: the step under the rock's front, as before 0.1.7) |
 | Step follows the rock | on | The step follows each cliff's own rock (round its corners, to a chain's end), and only the cliff beside the ground decides which side of the step it is on (off: as 0.1.7, with a groove a tile or two in front of the rock and corners' steps off their rock) |
@@ -107,11 +111,31 @@ than pop up.
 straight cliff for each facing, with the step on the line and the old one), each piece's own line
 (corners' quarter circles, chain ends), a closed chain round a plateau with outer and inner corners
 and staircase sides (no groove in front of any piece, the ground 2 tiles out on the low ground; 0.1.7's
-way had both), a gap opening into a slope, and the third channel. It needs no add-on API: run it with any Godot 4.4+ project, e.g. from
+way had both), a gap opening into a slope, the third channel, building patches (0.1.9), and kept fields written and read
+back (0.1.10). It needs no add-on API: run it with any Godot 4.4+ project, e.g. from
 Zenith's client folder, `godot --headless --path client -s <this folder>/tests/heights_test.gd`.
+
+## Kept hills
+
+With *Keep hills on disk* on, each field shown is written (on a worker, compressed) to
+`addons-data/terrain-elevation/fields/<map>/<x>_<y>.field` in Zenith's user data (Windows:
+`%APPDATA%\Godot\app_userdata\Zenith\`): when the field moves away, when the game ends or the
+add-on stops, and at most once a minute while it changes. `<map>` is the save's name (or the server's
+address) and the planet, as the hills' noise is. A file holds the settings it was made with, the hills'
+noise, the cliffs' terraces, the water's distances and the image Zenith was given, each stage with what
+it was made from. At a start the kept field nearest you (if it covers where you are) is read and shown at
+once, then worked out again from the ground as read: stages whose cliffs, water or settings are as they
+were are reused, and a field identical to the one shown isn't sent again. Delete the folder to forget them.
 
 ## Changes
 
+- **0.1.10:** hills kept. A start, a join, or going back to a place showed flat ground for 0.3-0.9 s
+  (2-3 s on a megabase) while the field was worked out. Now the field shown is kept on disk and shown at
+  once next time (*Keep hills on disk*, *Disk space for hills*); the last three places' stages are kept in
+  memory, so going back redoes only what changed (*Keep places in memory*); and with nothing kept, the
+  hills alone show at the start instead of waiting for the ground near you to be read (*Hills at once on
+  start*). The noise was already shifted and reused when the field moves, and buildings already redid
+  only round them (0.1.9).
 - **0.1.9:** fewer whole fields. A Zenith play-test log showed the field worked out again 14 times in
   one short session at the same place, each time a few buildings were placed or more cliffs read while
   exploring (0.1-0.6 s on a worker each; 2-3 s on a 75,000-building base), and Zenith taking each new
