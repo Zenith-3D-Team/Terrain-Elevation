@@ -84,6 +84,9 @@ const PATCH_PAD := 8.0
 var api
 
 var _values := {}
+## Zenith's TerrainFieldNative (api.terrain.native(): its C++ for heights.gd's maths), or null on a
+## Zenith or platform without it ("Fast native maths").
+var _native = null
 var _planet := ""
 var _seed := 0
 
@@ -154,6 +157,9 @@ func addon_start(a) -> void:
 		"note": "A building placed or removed redoes only the ground round it, and nothing is sent when no height changed. Off: the whole field again, faded in, as before 0.1.9."})
 	_values["batch_changes"] = s.add("batch_changes", "bool", true, "Calm redraws", {"section": "Terrain",
 		"note": "Cliffs and water found while exploring are gathered into one new field when you stop, not one every few seconds. Off: as before 0.1.9."})
+	_values["fast_native"] = s.add("fast_native", "bool", true, "Fast native maths", {"section": "Terrain",
+		"note": "Works the hills out in Zenith's C++ (the same heights, several times faster). Off, or on a Zenith without it: in this add-on's own script, as before 0.1.11."})
+	_native = api.terrain.native() if api.terrain.has_method("native") else null
 	s.changed.connect(_on_setting)
 	api.game_started.connect(_reset)
 	api.game_ended.connect(_reset)
@@ -533,6 +539,7 @@ func _start_job(focus: Vector2, ahead: Vector2, urgent: bool) -> void:
 	j.near_cliffs = bool(_values.get("cliff_ground", true))
 	# Three channels only for a Zenith that reads them: an older one turned the image into one channel.
 	j.channels = int(api.terrain.channels()) if api.terrain.has_method("channels") else 2
+	j.native = _native if bool(_values.get("fast_native", true)) else null
 	j.layers = _layers
 	_layers = null  # the job's while it runs
 	if j.origin == _origin and _patch_only():
