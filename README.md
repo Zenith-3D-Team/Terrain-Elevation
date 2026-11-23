@@ -42,6 +42,7 @@ On its page of the Add-ons menu:
 | Disk space for hills | 512 MB | The most the kept hills take (about 10-20 MB a place); the oldest go first |
 | Keep places in memory | on | The last 3 places' hills, cliffs and water kept in memory (about 14 MB each), so going back redoes only what changed (off: as before 0.1.10) |
 | Hills at once on start | on | With nothing kept for the place, the hills alone show as soon as the game starts; cliffs, water and buildings follow once the ground near you is read (off: as before, the first hills wait up to a second) |
+| Fast native maths | on | Works the hills out in Zenith's C++ (`api.terrain.native()`, Zenith 0.2.3 on Windows): the same heights to the last bit, a field in tens of milliseconds instead of a second or more. Off, or on a Zenith or platform without it: this add-on's own script, as before 0.1.11 |
 | Cliff height | 2.2 tiles | How much higher a cliff's high side is (0: cliffs just sit on the hills) |
 | Step on the cliff's line | on | The ground steps up right at the cliff's line, so the rock's whole face shows (off: the step under the rock's front, as before 0.1.7) |
 | Step follows the rock | on | The step follows each cliff's own rock (round its corners, to a chain's end), and only the cliff beside the ground decides which side of the step it is on (off: as 0.1.7, with a groove a tile or two in front of the rock and corners' steps off their rock) |
@@ -55,7 +56,7 @@ a millisecond of the main thread, and reads a chunk again when Zenith says its b
 A chunk counts as changed only when what it holds changed, whatever order Zenith lists it in, and
 only inside the field's square. When that or a setting changes, or the camera moves far, and things
 have been quiet for 0.8 s (at most 8 s, and at least 3 s after the last field),
-`scripts/heights.gd` works out a new height field on a worker thread: a grid of 768 x 768 heights,
+`scripts/heights.gd` works out a new height field on a worker thread (in Zenith's C++ when it has it: *Fast native maths*): a grid of 768 x 768 heights,
 2 tiles apart, round the camera's focus (1,536 tiles across). The grid keeps its place until the
 camera is 256 tiles from its middle. With "Hills arrive with the chunks" (the default) a grid that
 must move doesn't wait for quiet: it starts at once as a high-priority job, centred up to 192 tiles

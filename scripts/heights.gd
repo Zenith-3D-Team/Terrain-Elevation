@@ -102,6 +102,10 @@ var layers: Layers
 ## updates"): with everything else as the last field had it, only the pads inside them are worked
 ## out again, over the last field's output (empty: the whole field, as before).
 var patch_rects: Array = []
+## Zenith's TerrainFieldNative (api.terrain.native(), "Fast native maths"), or null: the hills, cliffs,
+## water, ground, pads and the image's floats worked out in its C++, to the same floats as the GDScript
+## here (which stays the path without it, and what the tests check against).
+var native = null
 
 # Out:
 var image: Image
@@ -181,7 +185,7 @@ func run() -> void:
 		else:
 			l.hills = PackedFloat32Array()
 			l.hills.resize(n)
-			_hills_rows(l.hills, 0, SIZE, 0, SIZE)
+			l.hills = _hills_into(l.hills, 0, SIZE, 0, SIZE)
 			redone.append("hills")
 		l.hills_key = hills_key
 	var with_cliffs := cliff_height > 0.0 and not cliffs.is_empty()
@@ -192,16 +196,29 @@ func run() -> void:
 		l.near = PackedFloat32Array()
 		l.near.resize(n)
 		if with_cliffs:
-			_cliffs(l.raise, l.near)
+			if native != null:
+				var rn: Array = native.cliffs(SIZE, origin, STEP, _cliff_floats(), seat, trace, cliff_height)
+				l.raise = rn[0]
+				l.near = rn[1]
+			else:
+				_cliffs(l.raise, l.near)
 			redone.append("cliffs")
 		l.cliffs_key = cliffs_key
 	var with_water := shore > 0.0 and not wet_chunks.is_empty()
 	var water_key := [origin, wet_sig] if with_water else []
 	if with_water and l.water_key != water_key:
-		l.water = _water_distance()
+		l.water = native.water_distance(SIZE, origin, STEP, wet_chunks) if native != null else _water_distance()
 		l.water_key = water_key
 		redone.append("water")
 	var base_key := [hills_key, cliffs_key, water_key, shore if with_water else 0.0]
+	if native != null and (l.base_key != base_key or l.full.size() != n):
+		var b: Array = native.base(l.hills, l.raise, l.water if with_water else PackedFloat32Array(), SIZE, STEP,
+			shore, EDGE, with_cliffs)
+		l.ground = b[0]
+		l.full = b[1]
+		l.lift = b[2]
+		l.base_key = base_key
+		redone.append("ground")
 	if l.base_key != base_key or l.full.size() != n:
 		var h := l.hills.duplicate()
 		var r := l.raise.duplicate()
@@ -229,13 +246,23 @@ func run() -> void:
 	var full := l.full
 	var h := l.ground
 	if not pads.is_empty():
-		full = full.duplicate()
-		h = h.duplicate()
-		_pads(full)
-		_pads(h)
+		if native != null:
+			var pairs := _pad_pairs()
+			full = native.pads(full, SIZE, origin, STEP, pairs, PAD_MARGIN)
+			h = native.pads(h, SIZE, origin, STEP, pairs, PAD_MARGIN)
+		else:
+			full = full.duplicate()
+			h = h.duplicate()
+			_pads(full)
+			_pads(h)
 		redone.append("buildings")
 	lift = l.lift
-	if channels >= 3:
+	if native != null:
+		var tint_n := l.near if channels >= 3 and near_cliffs and l.near.size() == n else PackedFloat32Array()
+		var data: PackedFloat32Array = native.interleave(full, h, tint_n, channels)
+		image = Image.create_from_data(SIZE, SIZE, false, Image.FORMAT_RGBF if channels >= 3 else Image.FORMAT_RGF, data.to_byte_array())
+		_keep_out(l, out_key, full, h, data)
+	elif channels >= 3:
 		var tint := l.near if near_cliffs and l.near.size() == n else PackedFloat32Array()
 		var rgb := PackedFloat32Array()
 		rgb.resize(n * 3)
@@ -291,6 +318,53 @@ func _hills_rows(h: PackedFloat32Array, i0: int, i1: int, j0: int, j1: int) -> v
 			h[row + i] = v
 
 
+## _hills_rows, in the native code when there is one; the array with them in (a new one from the native).
+func _hills_into(h: PackedFloat32Array, i0: int, i1: int, j0: int, j1: int) -> PackedFloat32Array:
+	if native == null:
+		_hills_rows(h, i0, i1, j0, j1)
+		return h
+	return native.hills(h, SIZE, origin, STEP, noise_seed, height, hill_size, detail, i0, i1, j0, j1)
+
+
+## The cliffs for the native code (TerrainFieldNative.cliffs): 11 floats each, its position, its high
+## side, its line's kind (cliff_line's, or a straight 4-tile run through its position as _cliffs takes
+## it) and points.
+func _cliff_floats() -> PackedFloat32Array:
+	var f := PackedFloat32Array()
+	f.resize(cliffs.size() * 11)
+	for k in cliffs.size():
+		var c: Array = cliffs[k]
+		var at: Vector2 = c[0]
+		var up: Vector2 = c[1]
+		var o := k * 11
+		f[o] = at.x
+		f[o + 1] = at.y
+		f[o + 2] = up.x
+		f[o + 3] = up.y
+		if not trace:
+			continue
+		var line: Array = cliff_line(at, str(c[2])) if c.size() > 2 else []
+		if line.is_empty():
+			var run0 := Vector2(-up.y, up.x)
+			line = [0, at - run0 * 2.0, at + run0 * 2.0]
+		f[o + 4] = float(line[0])
+		for p in line.size() - 1:
+			var v: Vector2 = line[p + 1]
+			f[o + 5 + p * 2] = v.x
+			f[o + 6 + p * 2] = v.y
+	return f
+
+
+## The buildings for the native code (TerrainFieldNative.pads): each one's position, then its half size.
+func _pad_pairs() -> PackedVector2Array:
+	var v := PackedVector2Array()
+	v.resize(pads.size() * 2)
+	for k in pads.size():
+		v[k * 2] = pads[k][0]
+		v[k * 2 + 1] = pads[k][1]
+	return v
+
+
 ## The field moved (its corner from `old_origin` to `origin`, whole texels apart), the hills'
 ## settings the same: the noise is the map's, so where the two squares overlap it is copied
 ## across and only the strips that came into view are worked out (a field moved 256 tiles works
@@ -321,12 +395,12 @@ func _hills_moved(l: Layers, old_origin: Vector2) -> bool:
 	var j0 := maxi(0, -dy)  # the rows the old field has
 	var j1 := mini(SIZE, SIZE - dy)
 	# Whole new rows above and below the old square, then the new columns beside it.
-	_hills_rows(h, 0, SIZE, 0, j0)
-	_hills_rows(h, 0, SIZE, j1, SIZE)
+	h = _hills_into(h, 0, SIZE, 0, j0)
+	h = _hills_into(h, 0, SIZE, j1, SIZE)
 	if i0 > 0:
-		_hills_rows(h, 0, i0, j0, j1)
+		h = _hills_into(h, 0, i0, j0, j1)
 	if i1 < SIZE:
-		_hills_rows(h, i1, SIZE, j0, j1)
+		h = _hills_into(h, i1, SIZE, j0, j1)
 	l.hills = h
 	return true
 
