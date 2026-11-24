@@ -144,6 +144,40 @@ var _save_task := -1
 var _load_task := -1  # the kept field near the focus being read at a start
 var _load_out := {}
 var _load_wait := 0.0
+var _noted := false  # a field's line was written this game (_field_note)
+## Step timers (`--te-timers` after Zenith's `--`): a frame whose add-on work passes TIMER_MS prints
+## each step's milliseconds, so a slow frame says which step it was.
+var _timers := OS.get_cmdline_user_args().has("--te-timers") or OS.get_environment("TE_TIMERS") == "1"
+var _tm: Array = []
+var _tm_at := 0
+const TIMER_MS := 8.0
+
+
+func _mark(step: String) -> void:
+	if not _timers:
+		return
+	var now := Time.get_ticks_usec()
+	_tm.append([step, (now - _tm_at) / 1000.0])
+	_tm_at = now
+
+
+func _marks_begin() -> void:
+	if _timers:
+		_tm.clear()
+		_tm_at = Time.get_ticks_usec()
+
+
+func _marks_end(t0: int) -> void:
+	if not _timers:
+		return
+	var ms := (Time.get_ticks_usec() - t0) / 1000.0
+	if ms < TIMER_MS:
+		return
+	var parts := PackedStringArray()
+	for m in _tm:
+		if float(m[1]) >= 0.5:
+			parts.append("%s %.1f" % [m[0], m[1]])
+	print("[te-timers] %.1f ms: %s (read %d, queue %d, scan %d)" % [ms, ", ".join(parts), _read.size(), _queue.size() - _queue_at, _scan_list.size()])
 
 
 func addon_start(a) -> void:
@@ -191,6 +225,8 @@ func addon_start(a) -> void:
 		"note": "With no hills kept for the place, the hills alone are drawn as soon as the game starts, and cliffs, water and buildings follow once the ground near you is read. Off: as before 0.1.10 (the first hills wait up to a second for it)."})
 	_values["fast_native"] = s.add("fast_native", "bool", true, "Fast native maths", {"section": "Terrain",
 		"note": "Works the hills out in Zenith's C++ (the same heights, several times faster). Off, or on a Zenith without it: in this add-on's own script, as before 0.1.11."})
+	_values["field_notes"] = s.add("field_notes", "bool", false, "Note each field in the log", {"section": "Speed",
+		"note": "A line in Zenith's log for every new field (where, its cliffs, water and buildings, how long it took). Off: only the first, as Zenith's log can be slow to write (a log on a hard disk froze the picture for a tenth of a second to a second each time). On: as before 0.1.12."})
 	_native = api.terrain.native() if api.terrain.has_method("native") else null
 	s.changed.connect(_on_setting)
 	api.game_started.connect(_reset)
@@ -224,7 +260,7 @@ func _on_setting(id: String, value) -> void:
 	if id == "memory_cache" and not bool(value):
 		_kept.clear()
 		_kept_order.clear()
-	if id.begins_with("disk_cache") or id == "memory_cache" or id == "quick_start":
+	if id.begins_with("disk_cache") or id == "memory_cache" or id == "quick_start" or id == "field_notes":
 		return  # how fields are kept, not what they are
 	_changed()
 
@@ -243,6 +279,7 @@ func _forget_all() -> void:
 	_kept.clear()
 	_kept_order.clear()
 	_shown_key = []
+	_noted = false
 	_provisional = false
 	_unsaved = false
 	_saved_here = false
@@ -287,8 +324,17 @@ func _changed(c = null, pads = null) -> void:
 
 
 func _process(delta: float) -> void:
+	var t0 := Time.get_ticks_usec()
+	_marks_begin()
+	_process_steps(delta)
+	_marks_end(t0)
+
+
+func _process_steps(delta: float) -> void:
 	_finish_job()
+	_mark("finish_job")
 	_save_some(delta)
+	_mark("save_some")
 	if not api.in_game() or not bool(_values.get("enabled", true)) or api.world.on_platform():
 		if api.terrain.is_on():
 			api.terrain.clear()
@@ -302,17 +348,23 @@ func _process(delta: float) -> void:
 		_planet = planet
 		_seed = hash(str(api.storage.save_key()) + "/" + planet) & 0x7fffffff
 		_begin_load()
+	_mark("planet")
 	_finish_load()
+	_mark("finish_load")
 	_scan -= delta
 	if _scan <= 0.0 and _scan_at >= _scan_list.size():
 		_scan = SCAN_EVERY
 		_begin_scan()
+	_mark("begin_scan")
 	_scan_some()
+	_mark("scan_some")
 	_read_some()
+	_mark("read_some")
 	_quiet += delta
 	_since += delta
 	var focus: Vector2 = api.world.focus()
 	var quick := bool(_values.get("responsive", true))
+	_mark("focus")
 	_track(focus, delta)
 	var ahead := _ahead(focus) if quick else focus
 	var due := _move_due(focus, ahead)
@@ -622,7 +674,9 @@ func _start_job(focus: Vector2, ahead: Vector2, urgent: bool) -> void:
 		# The field moves: the place it leaves written to disk and kept in memory, and the place it goes
 		# to taken from memory or disk if it was there before (its stages reused where unchanged).
 		_save_field()
+		_mark("job: save_field")
 		_keep_place(_origin, _layers)
+		_mark("job: keep_place")
 		_saved_here = false
 	var back = _kept.get(j.origin)
 	if back != null:
@@ -644,8 +698,10 @@ func _start_job(focus: Vector2, ahead: Vector2, urgent: bool) -> void:
 	# Shallow copies (a base's tens of thousands of buildings are gathered on the worker, not here):
 	# a chunk's list is only ever replaced here, never changed in place.
 	var level := bool(_values.get("level_buildings", true))
+	_mark("job: setup")
 	var inputs := [_wet.duplicate(), _wet_sigs.duplicate(), _cliffs.duplicate(), _cliff_sigs.duplicate(),
 		_pads.duplicate() if level else {}, _pad_sigs.duplicate() if level else {}]
+	_mark("job: inputs")
 	_job = j
 	_origin = j.origin
 	_centre = j.origin + Vector2(span, span) * 0.5
@@ -653,6 +709,7 @@ func _start_job(focus: Vector2, ahead: Vector2, urgent: bool) -> void:
 	_waited = 0.0
 	_since = 0.0
 	_task = WorkerThreadPool.add_task(_gather_and_run.bind(j, inputs), urgent, "Terrain Elevation heights")
+	_mark("job: add_task")
 
 
 ## On the worker: the field's inputs from the chunks in its square (and what its cliffs and water
@@ -697,6 +754,7 @@ func _finish_job() -> void:
 	if _job == null or not WorkerThreadPool.is_task_completed(_task):
 		return
 	WorkerThreadPool.wait_for_task_completion(_task)
+	_mark("done: wait")
 	var j := _job
 	_job = null
 	_task = -1
@@ -704,7 +762,7 @@ func _finish_job() -> void:
 	if j.unchanged:
 		return  # buildings changed, no height did: nothing to send
 	if j.image != null and not _shown_key.is_empty() and j.field_key == _shown_key:
-		api.note("hills round %s: as shown (kept), not sent again; %s, %d ms" % [str(_centre), ", ".join(j.redone), j.millis])
+		_field_note("hills round %s: as shown (kept), not sent again; %s, %d ms" % [str(_centre), ", ".join(j.redone), j.millis])
 		return
 	if j.image != null and api.in_game() and bool(_values.get("enabled", true)) and not api.world.on_platform():
 		_shown_key = j.field_key
@@ -717,10 +775,22 @@ func _finish_job() -> void:
 		var fade := float(_values.get("fade_in", 0.6))
 		if fade > 0.0 and j.patched == 0:  # a patch is a few small spots: no fade (one upload, not two)
 			j.image.set_meta(&"fade_in", fade)
+		_mark("done: before set")
 		api.terrain.set_heights(j.image, j.origin, Heights.STEP)
-		api.note("hills drawn round %s: %d cliffs, %d chunks with water, %d buildings; %s worked out, %d ms" % [
+		_mark("done: set_heights")
+		_field_note("hills drawn round %s: %d cliffs, %d chunks with water, %d buildings; %s worked out, %d ms" % [
 			str(_centre), j.cliffs.size(), j.wet_chunks.size(), j.pads.size(),
 			", ".join(j.redone) if not j.redone.is_empty() else "nothing", j.millis])
+		_mark("done: note")
+
+
+## A field's line for Zenith's log: only with the setting `field_notes` (and the first field of a game,
+## so the log still says the hills came). Zenith prints a note on the main thread, and a print waits
+## for the log's write: with Zenith's output going to a file on a hard disk, each took 0.1-1 s.
+func _field_note(text: String) -> void:
+	if bool(_values.get("field_notes", false)) or not _noted:
+		_noted = true
+		api.note(text)
 
 
 func _wait_job() -> void:
@@ -806,7 +876,7 @@ func _finish_load() -> void:
 		_waited = 0.0
 	_dirty = true
 	_since = 0.0
-	api.note("hills kept on disk drawn round %s; worked out again once the ground near is read" % str(centre))
+	_field_note("hills kept on disk drawn round %s; worked out again once the ground near is read" % str(centre))
 
 
 static func _read_kept(path: String, settings: Array, out: Dictionary) -> void:

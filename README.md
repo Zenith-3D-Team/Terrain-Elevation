@@ -43,6 +43,7 @@ On its page of the Add-ons menu:
 | Keep places in memory | on | The last 3 places' hills, cliffs and water kept in memory (about 14 MB each), so going back redoes only what changed (off: as before 0.1.10) |
 | Hills at once on start | on | With nothing kept for the place, the hills alone show as soon as the game starts; cliffs, water and buildings follow once the ground near you is read (off: as before, the first hills wait up to a second) |
 | Fast native maths | on | Works the hills out in Zenith's C++ (`api.terrain.native()`, Zenith 0.2.3 on Windows): the same heights to the last bit, a field in tens of milliseconds instead of a second or more. Off, or on a Zenith or platform without it: this add-on's own script, as before 0.1.11 |
+| Note each field in the log | off | A line in Zenith's log for every new field (where, its cliffs, water and buildings, how long it took). Off: only a game's first. On: as before 0.1.12 |
 | Cliff height | 2.2 tiles | How much higher a cliff's high side is (0: cliffs just sit on the hills) |
 | Step on the cliff's line | on | The ground steps up right at the cliff's line, so the rock's whole face shows (off: the step under the rock's front, as before 0.1.7) |
 | Step follows the rock | on | The step follows each cliff's own rock (round its corners, to a chain's end), and only the cliff beside the ground decides which side of the step it is on (off: as 0.1.7, with a groove a tile or two in front of the rock and corners' steps off their rock) |
@@ -115,6 +116,8 @@ and staircase sides (no groove in front of any piece, the ground 2 tiles out on 
 way had both), a gap opening into a slope, the third channel, building patches (0.1.9), and kept fields written and read
 back (0.1.10). It needs no add-on API: run it with any Godot 4.4+ project, e.g. from
 Zenith's client folder, `godot --headless --path client -s <this folder>/tests/heights_test.gd`.
+`tests/notes_test.gd` checks that only a game's first field is noted in the log unless *Note each
+field in the log* is on (0.1.12).
 
 ## Kept hills
 
@@ -130,6 +133,14 @@ were are reused, and a field identical to the one shown isn't sent again. Delete
 
 ## Changes
 
+- **0.1.12:** no freezes from the log. In a trailer take the picture froze for 0.1-1 s every few
+  seconds, each time a field arrived. Timed step by step in the real take: the field's maths and its
+  upload took a few milliseconds; the line this add-on wrote to Zenith's log for every field took the
+  rest. Zenith prints on the main thread, and with its output going to a file on a hard disk a print
+  waits for the disk (27 ms on average, 66 ms at worst with an idle disk; 0.1-1 s during a take). Now
+  only a game's first field is noted (*Note each field in the log* writes them all, as before). For a
+  slow frame's steps: `--te-timers` after Zenith's `--` (or `TE_TIMERS=1` in the environment) prints the
+  add-on's steps for every frame its work passes 8 ms.
 - **0.1.10:** hills kept. A start, a join, or going back to a place showed flat ground for 0.3-0.9 s
   (2-3 s on a megabase) while the field was worked out. Now the field shown is kept on disk and shown at
   once next time (*Keep hills on disk*, *Disk space for hills*); the last three places' stages are kept in
