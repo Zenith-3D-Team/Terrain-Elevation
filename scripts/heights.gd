@@ -66,6 +66,20 @@ const GAP_SOFTEN := 6.0
 const CLIFF_NEAREST_FALLOFF := 0.5
 const PAD_MARGIN := 4.0  # tiles round a levelled building over which the ground blends back
 const CHUNK := 32
+## "Redo only round changes" (`window`, 0.1.13): cliffs or water that changed in a few chunks redo their stage
+## in a square window round those chunks, not the whole grid, to the same floats where it shows.
+## Texels round a changed chunk (past the cliffs' blend band) whose terrace can change: a texel's carried
+## value comes from band ground within its own distance (36 texels where a terrace shows, 44.5 for the
+## blur's 6 texels round it).
+const WINDOW_REACH := 52
+## Texels the window reaches past those, so every texel the result is taken from sees all it depends on.
+const WINDOW_MARGIN := 52
+## Water: a texel's distance matters up to the widest shore (96 tiles: 49 texels); the window keeps it exact
+## that far round the changed chunks, and further out leaves the old (also past every shore).
+const WATER_REACH := 50
+const WATER_MARGIN := 51
+## A window this big a share of the grid or more: the whole grid instead (it would gain little).
+const WINDOW_MOST := 0.4
 
 # In:
 var origin := Vector2.ZERO
@@ -106,6 +120,15 @@ var patch_rects: Array = []
 ## water, ground, pads and the image's floats worked out in its C++, to the same floats as the GDScript
 ## here (which stays the path without it, and what the tests check against).
 var native = null
+## "Redo only round changes" (0.1.13): cliffs or water that changed in only some chunks redo their stage in a
+## window round them (`cliff_chunk_sigs` / `wet_chunk_sigs` against the layers'), to the same floats.
+var window := false
+## Each chunk's signature of its cliffs / water (main.gd's), for the chunks in the field's square.
+var cliff_chunk_sigs := {}
+var wet_chunk_sigs := {}
+## "Buildings kept per chunk" (0.1.13): the buildings as position, half size pairs, gathered from each chunk's
+## packed list (instead of `pads`, which then stays empty).
+var pad_pairs := PackedVector2Array()
 
 # Out:
 var image: Image
@@ -119,6 +142,9 @@ var redone := PackedStringArray()
 var unchanged := false
 ## Texels a patch worked out again (0: the whole field).
 var patched := 0
+## Texels the cliffs' / water's window covered (0: the whole grid, or not redone).
+var cliff_window := 0
+var water_window := 0
 ## The buildings' signature (main.gd's, whatever their order), beside out_key in field_key.
 var pads_sig := PackedInt64Array()
 ## What the field was made from, all of it (set by run()): two fields with the same key are the same,
@@ -146,6 +172,9 @@ class Layers:
 	var out_full := PackedFloat32Array()
 	var out_ground := PackedFloat32Array()
 	var out_data := PackedFloat32Array()
+	# Each chunk's cliffs / water signature the stages were made from (null: not known, a window can't be used).
+	var cliff_chunks = null
+	var wet_chunks = null
 
 	## A copy sharing the arrays (run() only ever puts new arrays in, never writes into kept ones), so
 	## another field's job can't change it: `with_out` false leaves the output out (about half the
@@ -163,6 +192,8 @@ class Layers:
 		c.ground = ground
 		c.full = full
 		c.lift = lift
+		c.cliff_chunks = cliff_chunks
+		c.wet_chunks = wet_chunks
 		if with_out:
 			c.out_key = out_key
 			c.out_full = out_full
@@ -177,6 +208,8 @@ func run() -> void:
 	if layers == null:
 		layers = Layers.new()
 	var l := layers
+	if pad_pairs.is_empty() and not pads.is_empty():
+		pad_pairs = _pad_pairs()
 	var hills_key := [origin, noise_seed, height, hill_size, detail]
 	if l.hills_key != hills_key or l.hills.size() != n:
 		var moved: bool = l.hills.size() == n and l.hills_key.size() == 5 and l.hills_key.slice(1) == hills_key.slice(1)
@@ -191,25 +224,189 @@ func run() -> void:
 	var with_cliffs := cliff_height > 0.0 and not cliffs.is_empty()
 	var cliffs_key := [origin, cliff_height, cliffs_sig, seat, trace] if with_cliffs else []
 	if l.cliffs_key != cliffs_key or l.raise.size() != n:
-		l.raise = PackedFloat32Array()
-		l.raise.resize(n)
-		l.near = PackedFloat32Array()
-		l.near.resize(n)
-		if with_cliffs:
-			if native != null:
-				var rn: Array = native.cliffs(SIZE, origin, STEP, _cliff_floats(), seat, trace, cliff_height)
-				l.raise = rn[0]
-				l.near = rn[1]
-			else:
-				_cliffs(l.raise, l.near)
-			redone.append("cliffs")
-		l.cliffs_key = cliffs_key
+		if with_cliffs and window and _cliffs_windowed(l):
+			l.cliffs_key = cliffs_key
+		else:
+			_cliffs_whole(l, with_cliffs, cliffs_key)
+	# (A chunk with cliffs always has a signature: none with cliffs there means they aren't known.)
+	l.cliff_chunks = cliff_chunk_sigs if not cliff_chunk_sigs.is_empty() or cliffs.is_empty() else null
 	var with_water := shore > 0.0 and not wet_chunks.is_empty()
 	var water_key := [origin, wet_sig] if with_water else []
-	if with_water and l.water_key != water_key:
-		l.water = native.water_distance(SIZE, origin, STEP, wet_chunks) if native != null else _water_distance()
-		l.water_key = water_key
-		redone.append("water")
+	if with_water:
+		if l.water_key != water_key:
+			if not (window and _water_windowed(l)):
+				l.water = native.water_distance(SIZE, origin, STEP, wet_chunks) if native != null else _water_distance(SIZE, origin)
+				redone.append("water")
+			l.water_key = water_key
+		l.wet_chunks = wet_chunk_sigs if not wet_chunk_sigs.is_empty() else null
+	_after_water(l, n, t0, hills_key, cliffs_key, with_cliffs, water_key, with_water)
+
+
+## The cliffs' stage over the whole grid.
+func _cliffs_whole(l: Layers, with_cliffs: bool, cliffs_key: Array) -> void:
+	var n := SIZE * SIZE
+	l.raise = PackedFloat32Array()
+	l.raise.resize(n)
+	l.near = PackedFloat32Array()
+	l.near.resize(n)
+	if with_cliffs:
+		if native != null:
+			var rn: Array = native.cliffs(SIZE, origin, STEP, _cliff_floats(cliffs), seat, trace, cliff_height)
+			l.raise = rn[0]
+			l.near = rn[1]
+		else:
+			_cliffs(l.raise, l.near, SIZE, origin, cliffs)
+		redone.append("cliffs")
+	l.cliffs_key = cliffs_key
+
+
+## The chunks whose signature differs between `old` and `now`, either way (a chunk in only one of them too).
+static func changed_chunks(old: Dictionary, now: Dictionary) -> Array:
+	var out: Array = []
+	for c in now:
+		if old.get(c) != now[c]:
+			out.append(c)
+	for c in old:
+		if not now.has(c):
+			out.append(c)
+	return out
+
+
+## The texels round `chunks` (each chunk's 16 x 16, grown by `pad` then `reach`) a stage is taken from, and the
+## square window (that grown by `margin`, inside the grid) it is worked out over: [Rect2i, Rect2i]. [Rect2i()]
+## when nothing of them is in the grid; [] when the window would be WINDOW_MOST of the grid or more.
+static func window_for(field_origin: Vector2, chunks: Array, pad: int, reach: int, margin: int) -> Array:
+	var per := int(CHUNK / STEP)
+	var lo := Vector2i(1 << 30, 1 << 30)
+	var hi := Vector2i(-(1 << 30), -(1 << 30))
+	for c in chunks:
+		var p := Vector2i(floori((c.x * CHUNK - field_origin.x) / STEP), floori((c.y * CHUNK - field_origin.y) / STEP))
+		lo = lo.min(p)
+		hi = hi.max(p + Vector2i(per, per))
+	var grid := Rect2i(0, 0, SIZE, SIZE)
+	var out := Rect2i(lo, hi - lo).grow(pad + reach).intersection(grid)
+	if not out.has_area():
+		return [Rect2i()]
+	var win := out.grow(margin).intersection(grid)
+	var side := maxi(win.size.x, win.size.y)
+	if float(side * side) >= WINDOW_MOST * SIZE * SIZE:
+		return []
+	# Square (the native maths takes one), still inside the grid and holding `win`.
+	var at := Vector2i(mini(win.position.x, SIZE - side), mini(win.position.y, SIZE - side))
+	return [out, Rect2i(at, Vector2i(side, side))]
+
+
+## The cliffs that changed in only some chunks: their stage worked out in a window round those chunks and put
+## over the last one's there (copies: the kept arrays aren't written into). False: the whole grid instead
+## (the stage made otherwise, its chunks not known, or the window too big).
+func _cliffs_windowed(l: Layers) -> bool:
+	var n := SIZE * SIZE
+	if l.cliff_chunks == null or cliff_chunk_sigs.is_empty() or l.raise.size() != n or l.near.size() != n:
+		return false
+	var old: Array = l.cliffs_key
+	if old.is_empty():
+		var had: Dictionary = l.cliff_chunks
+		if not had.is_empty():
+			return false  # (cliffs there, at a cliff height of 0)
+	elif old.size() != 5 or old[0] != origin or old[1] != cliff_height or old[3] != seat or old[4] != trace:
+		return false
+	var chunks := changed_chunks(l.cliff_chunks, cliff_chunk_sigs)
+	if chunks.is_empty():
+		return false
+	var rad := int(ceil(CLIFF_NEAR / STEP))
+	var w := window_for(origin, chunks, rad + 2, WINDOW_REACH, WINDOW_MARGIN)
+	if w.is_empty():
+		return false
+	if w.size() == 1:
+		redone.append("cliffs (none in the grid)")
+		return true
+	var out: Rect2i = w[0]
+	var win: Rect2i = w[1]
+	var side := win.size.x
+	var worg := origin + Vector2(win.position) * STEP
+	# The cliffs that reach the window, in their order (the sums in each texel the same as the whole grid's).
+	var list: Array = []
+	for c in cliffs:
+		var at: Vector2 = c[0]
+		var ci := int(floor((at.x - worg.x) / STEP))
+		var cj := int(floor((at.y - worg.y) / STEP))
+		if ci >= -rad - 1 and cj >= -rad - 1 and ci <= side + rad and cj <= side + rad:
+			list.append(c)
+	var rw := PackedFloat32Array()
+	var nw := PackedFloat32Array()
+	rw.resize(side * side)
+	nw.resize(side * side)
+	if not list.is_empty():
+		if native != null:
+			var rn: Array = native.cliffs(side, worg, STEP, _cliff_floats(list), seat, trace, cliff_height)
+			rw = rn[0]
+			nw = rn[1]
+		else:
+			_cliffs(rw, nw, side, worg, list)
+	var raise := l.raise.duplicate()
+	var near := l.near.duplicate()
+	for j in range(out.position.y, out.end.y):
+		var row := j * SIZE
+		var wrow := (j - win.position.y) * side - win.position.x
+		for i in range(out.position.x, out.end.x):
+			raise[row + i] = rw[wrow + i]
+			near[row + i] = nw[wrow + i]
+	l.raise = raise
+	l.near = near
+	cliff_window = side * side
+	redone.append("cliffs (window %d x %d)" % [side, side])
+	return true
+
+
+## The water that changed in only some chunks: its distances worked out in a window round them, exact as far
+## as the widest shore reaches (WATER_REACH), the old ones kept further out (past every shore there too).
+func _water_windowed(l: Layers) -> bool:
+	var n := SIZE * SIZE
+	if l.wet_chunks == null or wet_chunk_sigs.is_empty() or l.water.size() != n or l.water_key.size() != 2 			or l.water_key[0] != origin:
+		return false
+	var chunks := changed_chunks(l.wet_chunks, wet_chunk_sigs)
+	if chunks.is_empty():
+		return false
+	var w := window_for(origin, chunks, 1, WATER_REACH, WATER_MARGIN)
+	if w.is_empty():
+		return false
+	if w.size() == 1:
+		redone.append("water (none in the grid)")
+		return true
+	var out: Rect2i = w[0]
+	var win: Rect2i = w[1]
+	var side := win.size.x
+	var worg := origin + Vector2(win.position) * STEP
+	# Only the chunks over the window (a distance is a least, whatever the order).
+	var area := Rect2(worg - Vector2(CHUNK, CHUNK), Vector2(side * STEP + CHUNK, side * STEP + CHUNK))
+	var some := {}
+	for c in wet_chunks:
+		if area.has_point(Vector2(c) * CHUNK):
+			some[c] = wet_chunks[c]
+	var dw := PackedFloat32Array()
+	if not some.is_empty():
+		if native != null:
+			dw = native.water_distance(side, worg, STEP, some)
+		else:
+			var keep := wet_chunks
+			wet_chunks = some
+			dw = _water_distance(side, worg)
+			wet_chunks = keep
+	var water := l.water.duplicate()
+	for j in range(out.position.y, out.end.y):
+		var row := j * SIZE
+		var wrow := (j - win.position.y) * side - win.position.x
+		for i in range(out.position.x, out.end.x):
+			water[row + i] = dw[wrow + i] if not dw.is_empty() else 1.0e9
+	l.water = water
+	water_window = side * side
+	redone.append("water (window %d x %d)" % [side, side])
+	return true
+
+
+## The stages after the water: the ground, the pads and the image (run()'s second half).
+func _after_water(l: Layers, n: int, t0: int, hills_key: Array, cliffs_key: Array, with_cliffs: bool, water_key: Array,
+		with_water: bool) -> void:
 	var base_key := [hills_key, cliffs_key, water_key, shore if with_water else 0.0]
 	if native != null and (l.base_key != base_key or l.full.size() != n):
 		var b: Array = native.base(l.hills, l.raise, l.water if with_water else PackedFloat32Array(), SIZE, STEP,
@@ -245,11 +442,10 @@ func run() -> void:
 		return
 	var full := l.full
 	var h := l.ground
-	if not pads.is_empty():
+	if not pad_pairs.is_empty():
 		if native != null:
-			var pairs := _pad_pairs()
-			full = native.pads(full, SIZE, origin, STEP, pairs, PAD_MARGIN)
-			h = native.pads(h, SIZE, origin, STEP, pairs, PAD_MARGIN)
+			full = native.pads(full, SIZE, origin, STEP, pad_pairs, PAD_MARGIN)
+			h = native.pads(h, SIZE, origin, STEP, pad_pairs, PAD_MARGIN)
 		else:
 			full = full.duplicate()
 			h = h.duplicate()
@@ -329,11 +525,11 @@ func _hills_into(h: PackedFloat32Array, i0: int, i1: int, j0: int, j1: int) -> P
 ## The cliffs for the native code (TerrainFieldNative.cliffs): 11 floats each, its position, its high
 ## side, its line's kind (cliff_line's, or a straight 4-tile run through its position as _cliffs takes
 ## it) and points.
-func _cliff_floats() -> PackedFloat32Array:
+func _cliff_floats(list: Array) -> PackedFloat32Array:
 	var f := PackedFloat32Array()
-	f.resize(cliffs.size() * 11)
-	for k in cliffs.size():
-		var c: Array = cliffs[k]
+	f.resize(list.size() * 11)
+	for k in list.size():
+		var c: Array = list[k]
 		var at: Vector2 = c[0]
 		var up: Vector2 = c[1]
 		var o := k * 11
@@ -476,8 +672,8 @@ static func line_offset(line: Array, p: Vector2) -> Vector2:
 ## nearest texel near a cliff (a two-pass chamfer carrying it), box-blurred so the plateau's far
 ## edges are soft, faded out by CLIFF_REACH. Into `near` how near a cliff each texel is (0-1, see
 ## the top): the most of any cliff's, faded where a line ends as its raise is.
-func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array) -> void:
-	var n := SIZE * SIZE
+func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array, gs: int, org: Vector2, list: Array) -> void:
+	var n := gs * gs
 	var wsum := PackedFloat32Array()
 	wsum.resize(n)
 	var ssum := PackedFloat32Array()
@@ -500,7 +696,7 @@ func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array) -> void:
 	# `trace`: each cliff's own line (cliff_line), else a straight 4-tile run through its position.
 	var lines: Array = []
 	if trace:
-		for c in cliffs:
+		for c in list:
 			var line: Array = cliff_line(c[0], str(c[2])) if c.size() > 2 else []
 			if line.is_empty():
 				var at0: Vector2 = c[0]
@@ -514,27 +710,27 @@ func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array) -> void:
 		nearest.fill(1.0e9)
 	if seat or trace:
 		inside.resize(n)
-		for ck in cliffs.size():
-			var c: Array = cliffs[ck]
+		for ck in list.size():
+			var c: Array = list[ck]
 			var at: Vector2 = c[0]
 			var up: Vector2 = c[1]
 			var run := Vector2(-up.y, up.x)
-			var ci := int(floor((at.x - origin.x) / STEP))
-			var cj := int(floor((at.y - origin.y) / STEP))
+			var ci := int(floor((at.x - org.x) / STEP))
+			var cj := int(floor((at.y - org.y) / STEP))
 			var offs := PackedVector2Array()
 			if trace:
 				offsets.append(offs)
-			if ci < -rad or cj < -rad or ci >= SIZE + rad or cj >= SIZE + rad:
+			if ci < -rad or cj < -rad or ci >= gs + rad or cj >= gs + rad:
 				continue
-			for j2 in range(maxi(cj - rad, 0), mini(cj + rad + 1, SIZE)):
-				for i2 in range(maxi(ci - rad, 0), mini(ci + rad + 1, SIZE)):
-					var rel := _centre(i2, j2) - at
+			for j2 in range(maxi(cj - rad, 0), mini(cj + rad + 1, gs)):
+				for i2 in range(maxi(ci - rad, 0), mini(ci + rad + 1, gs)):
+					var rel := (org + Vector2(i2 + 0.5, j2 + 0.5) * STEP) - at
 					# Within a run (a 4-tile segment), easing out over a tile past its end, so a gap (a
 					# blown-up cliff) still opens fully a tile in.
 					var ins := 0.0
-					var idx := j2 * SIZE + i2
+					var idx := j2 * gs + i2
 					if trace:
-						var off := line_offset(lines[ck], _centre(i2, j2))
+						var off := line_offset(lines[ck], (org + Vector2(i2 + 0.5, j2 + 0.5) * STEP))
 						offs.append(off)
 						if absf(off.y) <= CLIFF_NEAR:
 							ins = 1.0 - clampf(off.x, 0.0, 1.0)
@@ -545,19 +741,19 @@ func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array) -> void:
 						ins = 1.0 - clampf(absf(rel.dot(run)) - 2.0, 0.0, 1.0)
 					if ins > inside[idx]:
 						inside[idx] = ins
-	for ck in cliffs.size():
-		var c: Array = cliffs[ck]
+	for ck in list.size():
+		var c: Array = list[ck]
 		var at: Vector2 = c[0]
 		var up: Vector2 = c[1]
 		var run := Vector2(-up.y, up.x)
-		var ci := int(floor((at.x - origin.x) / STEP))
-		var cj := int(floor((at.y - origin.y) / STEP))
-		if ci < -rad or cj < -rad or ci >= SIZE + rad or cj >= SIZE + rad:
+		var ci := int(floor((at.x - org.x) / STEP))
+		var cj := int(floor((at.y - org.y) / STEP))
+		if ci < -rad or cj < -rad or ci >= gs + rad or cj >= gs + rad:
 			continue
 		var offs: PackedVector2Array = offsets[ck] if trace else PackedVector2Array()
 		var at_off := 0
-		for j2 in range(maxi(cj - rad, 0), mini(cj + rad + 1, SIZE)):
-			for i2 in range(maxi(ci - rad, 0), mini(ci + rad + 1, SIZE)):
+		for j2 in range(maxi(cj - rad, 0), mini(cj + rad + 1, gs)):
+			for i2 in range(maxi(ci - rad, 0), mini(ci + rad + 1, gs)):
 				# Tiles past the cliff's run (0 beside it; along - 2 for a straight 4-tile run through its
 				# position) and which side of its line.
 				var past := 0.0
@@ -570,7 +766,7 @@ func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array) -> void:
 					side = off.y
 					along = past + 2.0
 				else:
-					var rel := _centre(i2, j2) - at
+					var rel := (org + Vector2(i2 + 0.5, j2 + 0.5) * STEP) - at
 					along = absf(rel.dot(run))
 					side = rel.dot(up)
 				# Distance to the cliff's run (a 4-tile segment), not to its middle.
@@ -580,7 +776,7 @@ func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array) -> void:
 				# Sharp beside the rock; past its run (a gap where a cliff was blown up, or the end
 				# of a chain) the step opens into a slope, so no bare wall is left standing.
 				var open := clampf((along - 2.0) / GAP_SOFTEN, 0.0, 1.0)
-				var idx := j2 * SIZE + i2
+				var idx := j2 * gs + i2
 				if seat or trace:
 					open *= 1.0 - inside[idx]
 				var widen := open * GAP_SLOPE * 0.5
@@ -615,39 +811,39 @@ func _cliffs(raise: PackedFloat32Array, near_out: PackedFloat32Array) -> void:
 			d[idx] = 0.0
 	const A := 1.0
 	const B := 1.4142
-	for jj in SIZE:
-		for ii in SIZE:
-			var idx := jj * SIZE + ii
+	for jj in gs:
+		for ii in gs:
+			var idx := jj * gs + ii
 			if ii > 0 and d[idx - 1] + A < d[idx]:
 				d[idx] = d[idx - 1] + A
 				val[idx] = val[idx - 1]
 			if jj > 0:
-				if d[idx - SIZE] + A < d[idx]:
-					d[idx] = d[idx - SIZE] + A
-					val[idx] = val[idx - SIZE]
-				if ii > 0 and d[idx - SIZE - 1] + B < d[idx]:
-					d[idx] = d[idx - SIZE - 1] + B
-					val[idx] = val[idx - SIZE - 1]
-				if ii < SIZE - 1 and d[idx - SIZE + 1] + B < d[idx]:
-					d[idx] = d[idx - SIZE + 1] + B
-					val[idx] = val[idx - SIZE + 1]
-	for jj in range(SIZE - 1, -1, -1):
-		for ii in range(SIZE - 1, -1, -1):
-			var idx := jj * SIZE + ii
-			if ii < SIZE - 1 and d[idx + 1] + A < d[idx]:
+				if d[idx - gs] + A < d[idx]:
+					d[idx] = d[idx - gs] + A
+					val[idx] = val[idx - gs]
+				if ii > 0 and d[idx - gs - 1] + B < d[idx]:
+					d[idx] = d[idx - gs - 1] + B
+					val[idx] = val[idx - gs - 1]
+				if ii < gs - 1 and d[idx - gs + 1] + B < d[idx]:
+					d[idx] = d[idx - gs + 1] + B
+					val[idx] = val[idx - gs + 1]
+	for jj in range(gs - 1, -1, -1):
+		for ii in range(gs - 1, -1, -1):
+			var idx := jj * gs + ii
+			if ii < gs - 1 and d[idx + 1] + A < d[idx]:
 				d[idx] = d[idx + 1] + A
 				val[idx] = val[idx + 1]
-			if jj < SIZE - 1:
-				if d[idx + SIZE] + A < d[idx]:
-					d[idx] = d[idx + SIZE] + A
-					val[idx] = val[idx + SIZE]
-				if ii < SIZE - 1 and d[idx + SIZE + 1] + B < d[idx]:
-					d[idx] = d[idx + SIZE + 1] + B
-					val[idx] = val[idx + SIZE + 1]
-				if ii > 0 and d[idx + SIZE - 1] + B < d[idx]:
-					d[idx] = d[idx + SIZE - 1] + B
-					val[idx] = val[idx + SIZE - 1]
-	var soft := _box_blur(val, CLIFF_BLUR)
+			if jj < gs - 1:
+				if d[idx + gs] + A < d[idx]:
+					d[idx] = d[idx + gs] + A
+					val[idx] = val[idx + gs]
+				if ii < gs - 1 and d[idx + gs + 1] + B < d[idx]:
+					d[idx] = d[idx + gs + 1] + B
+					val[idx] = val[idx + gs + 1]
+				if ii > 0 and d[idx + gs - 1] + B < d[idx]:
+					d[idx] = d[idx + gs - 1] + B
+					val[idx] = val[idx + gs - 1]
+	var soft := _box_blur(val, CLIFF_BLUR, gs)
 	for idx in n:
 		# Tiles to the nearest cliff: within the band its own, beyond it the band's edge and on.
 		var tiles := near[idx] if d[idx] == 0.0 else CLIFF_NEAR + d[idx] * STEP
@@ -692,9 +888,9 @@ func _patch(l: Layers) -> void:
 		unchanged = true
 		return
 	# Each pad into the dirty blocks it reaches.
-	for k in pads.size():
-		var at: Vector2 = pads[k][0]
-		var reach: Vector2 = pads[k][1] + Vector2(PAD_MARGIN, PAD_MARGIN)
+	for k in pad_pairs.size() / 2:
+		var at: Vector2 = pad_pairs[k * 2]
+		var reach: Vector2 = pad_pairs[k * 2 + 1] + Vector2(PAD_MARGIN, PAD_MARGIN)
 		var i0 := maxi(int(floor((at.x - reach.x - origin.x) / STEP)), 0)
 		var i1 := mini(int(floor((at.x + reach.x - origin.x) / STEP)), SIZE - 1)
 		var j0 := maxi(int(floor((at.y - reach.y - origin.y) / STEP)), 0)
@@ -741,8 +937,8 @@ func _pads_window(base: PackedFloat32Array, out: PackedFloat32Array, list: Array
 	var hsum := PackedFloat32Array()
 	hsum.resize(w * win.size.y)
 	for k in list:
-		var at: Vector2 = pads[k][0]
-		var half: Vector2 = pads[k][1]
+		var at: Vector2 = pad_pairs[k * 2]
+		var half: Vector2 = pad_pairs[k * 2 + 1]
 		var li := clampi(int(floor((at.x - origin.x) / STEP)), 0, SIZE - 1)
 		var lj := clampi(int(floor((at.y - origin.y) / STEP)), 0, SIZE - 1)
 		var level := base[lj * SIZE + li]
@@ -786,15 +982,16 @@ func _pads(f: PackedFloat32Array) -> void:
 	var hsum := PackedFloat32Array()
 	hsum.resize(n)
 	var levels := PackedFloat32Array()
-	levels.resize(pads.size())
-	for k in pads.size():
-		var at: Vector2 = pads[k][0]
+	var count := pad_pairs.size() / 2
+	levels.resize(count)
+	for k in count:
+		var at: Vector2 = pad_pairs[k * 2]
 		var i := clampi(int(floor((at.x - origin.x) / STEP)), 0, SIZE - 1)
 		var j := clampi(int(floor((at.y - origin.y) / STEP)), 0, SIZE - 1)
 		levels[k] = f[j * SIZE + i]
-	for k in pads.size():
-		var at: Vector2 = pads[k][0]
-		var half: Vector2 = pads[k][1]
+	for k in count:
+		var at: Vector2 = pad_pairs[k * 2]
+		var half: Vector2 = pad_pairs[k * 2 + 1]
 		var reach := half + Vector2(PAD_MARGIN, PAD_MARGIN)
 		var i0 := maxi(int(floor((at.x - reach.x - origin.x) / STEP)), 0)
 		var i1 := mini(int(floor((at.x + reach.x - origin.x) / STEP)), SIZE - 1)
@@ -817,35 +1014,35 @@ func _pads(f: PackedFloat32Array) -> void:
 
 
 ## A separable box blur of `src` over `r` texels each way (running sums, clamped at the edges).
-func _box_blur(src: PackedFloat32Array, r: int) -> PackedFloat32Array:
+func _box_blur(src: PackedFloat32Array, r: int, gs := SIZE) -> PackedFloat32Array:
 	var tmp := PackedFloat32Array()
 	tmp.resize(src.size())
 	var out := PackedFloat32Array()
 	out.resize(src.size())
 	var span := float(2 * r + 1)
-	for jj in SIZE:
-		var row := jj * SIZE
+	for jj in gs:
+		var row := jj * gs
 		var acc := 0.0
 		for ii in range(-r, r + 1):
-			acc += src[row + clampi(ii, 0, SIZE - 1)]
-		for ii in SIZE:
+			acc += src[row + clampi(ii, 0, gs - 1)]
+		for ii in gs:
 			tmp[row + ii] = acc / span
-			acc += src[row + mini(ii + r + 1, SIZE - 1)] - src[row + maxi(ii - r, 0)]
-	for ii in SIZE:
+			acc += src[row + mini(ii + r + 1, gs - 1)] - src[row + maxi(ii - r, 0)]
+	for ii in gs:
 		var acc := 0.0
 		for jj in range(-r, r + 1):
-			acc += tmp[clampi(jj, 0, SIZE - 1) * SIZE + ii]
-		for jj in SIZE:
-			out[jj * SIZE + ii] = acc / span
-			acc += tmp[mini(jj + r + 1, SIZE - 1) * SIZE + ii] - tmp[maxi(jj - r, 0) * SIZE + ii]
+			acc += tmp[clampi(jj, 0, gs - 1) * gs + ii]
+		for jj in gs:
+			out[jj * gs + ii] = acc / span
+			acc += tmp[mini(jj + r + 1, gs - 1) * gs + ii] - tmp[maxi(jj - r, 0) * gs + ii]
 	return out
 
 
 ## Distance to water in texels (a two-pass chamfer over the grid); empty when no water lies in it.
-func _water_distance() -> PackedFloat32Array:
+func _water_distance(gs: int, org: Vector2) -> PackedFloat32Array:
 	var far := 1.0e9
 	var d := PackedFloat32Array()
-	d.resize(SIZE * SIZE)
+	d.resize(gs * gs)
 	d.fill(far)
 	var any := false
 	for chunk in wet_chunks:
@@ -855,41 +1052,41 @@ func _water_distance() -> PackedFloat32Array:
 			for tx in CHUNK:
 				if kinds[ty * CHUNK + tx] == 0:
 					continue
-				var i := int(floor((base.x + tx + 0.5 - origin.x) / STEP))
-				var j := int(floor((base.y + ty + 0.5 - origin.y) / STEP))
-				if i < 0 or j < 0 or i >= SIZE or j >= SIZE:
+				var i := int(floor((base.x + tx + 0.5 - org.x) / STEP))
+				var j := int(floor((base.y + ty + 0.5 - org.y) / STEP))
+				if i < 0 or j < 0 or i >= gs or j >= gs:
 					continue
-				d[j * SIZE + i] = 0.0
+				d[j * gs + i] = 0.0
 				any = true
 	if not any:
 		return PackedFloat32Array()
 	const A := 1.0
 	const B := 1.4142
-	for j in SIZE:
-		for i in SIZE:
-			var idx := j * SIZE + i
+	for j in gs:
+		for i in gs:
+			var idx := j * gs + i
 			var v := d[idx]
 			if i > 0:
 				v = minf(v, d[idx - 1] + A)
 			if j > 0:
-				v = minf(v, d[idx - SIZE] + A)
+				v = minf(v, d[idx - gs] + A)
 				if i > 0:
-					v = minf(v, d[idx - SIZE - 1] + B)
-				if i < SIZE - 1:
-					v = minf(v, d[idx - SIZE + 1] + B)
+					v = minf(v, d[idx - gs - 1] + B)
+				if i < gs - 1:
+					v = minf(v, d[idx - gs + 1] + B)
 			d[idx] = v
-	for j in range(SIZE - 1, -1, -1):
-		for i in range(SIZE - 1, -1, -1):
-			var idx := j * SIZE + i
+	for j in range(gs - 1, -1, -1):
+		for i in range(gs - 1, -1, -1):
+			var idx := j * gs + i
 			var v := d[idx]
-			if i < SIZE - 1:
+			if i < gs - 1:
 				v = minf(v, d[idx + 1] + A)
-			if j < SIZE - 1:
-				v = minf(v, d[idx + SIZE] + A)
-				if i < SIZE - 1:
-					v = minf(v, d[idx + SIZE + 1] + B)
+			if j < gs - 1:
+				v = minf(v, d[idx + gs] + A)
+				if i < gs - 1:
+					v = minf(v, d[idx + gs + 1] + B)
 				if i > 0:
-					v = minf(v, d[idx + SIZE - 1] + B)
+					v = minf(v, d[idx + gs - 1] + B)
 			d[idx] = v
 	return d
 

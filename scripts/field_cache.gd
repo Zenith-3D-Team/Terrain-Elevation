@@ -56,7 +56,7 @@ static func write(path: String, settings: Array, origin: Vector2, channels: int,
 	f.store_var({"channels": channels, "field_key": field_key, "lift": l.lift,
 		"hills_key": l.hills_key, "hills": l.hills, "cliffs_key": l.cliffs_key, "raise": l.raise, "near": l.near,
 		"water_key": l.water_key, "water": l.water, "base_key": l.base_key, "ground": l.ground, "full": l.full,
-		"out_data": l.out_data})
+		"out_data": l.out_data, "cliff_chunks": l.cliff_chunks, "wet_chunks": l.wet_chunks})
 	f.close()
 	if FileAccess.file_exists(path):
 		DirAccess.remove_absolute(path)
@@ -64,6 +64,14 @@ static func write(path: String, settings: Array, origin: Vector2, channels: int,
 		return false
 	prune(root, cap)
 	return true
+
+
+## How much of the field with its corner at `a` the one at `b` covers (0-1; the same place: 1).
+static func overlap(a: Vector2, b: Vector2) -> float:
+	var span := Heights.SIZE * Heights.STEP
+	var w := maxf(span - absf(a.x - b.x), 0.0)
+	var h := maxf(span - absf(a.y - b.y), 0.0)
+	return w * h / (span * span)
 
 
 ## A kept field, read back: {origin, channels, field_key, lift, layers, image}; {} when there is none,
@@ -98,6 +106,11 @@ static func read(path: String, settings: Array) -> Dictionary:
 		l.set(k, v)
 	var water = body.get("water")
 	l.water = water if water is PackedFloat32Array else PackedFloat32Array()
+	# (0.1.13: each chunk's cliffs and water signature, for a window's redo; a file without them: not known.)
+	var cc = body.get("cliff_chunks")
+	l.cliff_chunks = cc if cc is Dictionary else null
+	var wc = body.get("wet_chunks")
+	l.wet_chunks = wc if wc is Dictionary else null
 	var lift = body.get("lift")
 	l.lift = lift if lift is Vector2 else Vector2.ZERO
 	# No output kept in the stages: the next field builds its own (a patch needs the whole field's).

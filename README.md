@@ -44,6 +44,11 @@ On its page of the Add-ons menu:
 | Hills at once on start | on | With nothing kept for the place, the hills alone show as soon as the game starts; cliffs, water and buildings follow once the ground near you is read (off: as before, the first hills wait up to a second) |
 | Fast native maths | on | Works the hills out in Zenith's C++ (`api.terrain.native()`, Zenith 0.2.3 on Windows): the same heights to the last bit, a field in tens of milliseconds instead of a second or more. Off, or on a Zenith or platform without it: this add-on's own script, as before 0.1.11 |
 | Note each field in the log | off | A line in Zenith's log for every new field (where, its cliffs, water and buildings, how long it took). Off: only a game's first. On: as before 0.1.12 |
+| Work on Zenith's job threads | on | The field's maths, the kept field's reading and the writes to disk run on Zenith's own job threads (`api.jobs`, add-on API 1.96), which the render thread never takes a job from. Off, or on an older Zenith: Godot's shared worker threads, as before 0.1.13 |
+| Redo only round changes | on | Cliffs or water found in a few chunks work out the cliffs' terraces or the water's distances again only in a window round those chunks (about a ninth of the grid for one chunk's cliffs), to the same floats as the whole grid gives. Off: the whole grid, as before 0.1.13 |
+| Terraces with their cliffs | on | With *Redo only round changes*, cliffs or water found in chunks close together (within 12 chunks) are drawn after the quick waits (about 2 s), even while moving, instead of waiting for calm (up to 15 s). Off: as before 0.1.13 |
+| Buildings kept per chunk | on | Each chunk's buildings kept as a packed list when read, so a new field gathers them with a copy instead of building a list of lists (the same heights). Off: as before 0.1.13 |
+| Fewer kept places on disk | on | A place isn't written to disk when one written this session covers three quarters of it or more (fields 64 tiles apart overlap 92-96%). Off: every place written, as before 0.1.13 |
 | Cliff height | 2.2 tiles | How much higher a cliff's high side is (0: cliffs just sit on the hills) |
 | Step on the cliff's line | on | The ground steps up right at the cliff's line, so the rock's whole face shows (off: the step under the rock's front, as before 0.1.7) |
 | Step follows the rock | on | The step follows each cliff's own rock (round its corners, to a chain's end), and only the cliff beside the ground decides which side of the step it is on (off: as 0.1.7, with a groove a tile or two in front of the rock and corners' steps off their rock) |
@@ -118,6 +123,13 @@ back (0.1.10). It needs no add-on API: run it with any Godot 4.4+ project, e.g. 
 Zenith's client folder, `godot --headless --path client -s <this folder>/tests/heights_test.gd`.
 `tests/notes_test.gd` checks that only a game's first field is noted in the log unless *Note each
 field in the log* is on (0.1.12).
+`tests/window_test.gd` (0.1.13) checks, for the GDScript and the native maths, that a cliffs' or water's redo in
+a window round the changed chunks gives the field a whole redo gives, to the last float (cliffs added, removed,
+turned, at the grid's corner, the first in a field; ponds added, by the lake, removed; both at once; a second
+window over the first; a change too spread out takes the whole grid). `tests/update_test.gd` checks where jobs
+run (api.jobs, else Godot's pool), the disk's overlap rule, which changes skip the calm waits, the same field from
+each chunk's packed buildings, and the chunks' signatures kept on disk. `tests/native_test.gd` checks the native
+maths against the GDScript. All three need Zenith's client folder (`-s` as above, with `--audio-driver Dummy`).
 
 ## Kept hills
 
@@ -133,6 +145,15 @@ were are reused, and a field identical to the one shown isn't sent again. Delete
 
 ## Changes
 
+- **0.1.13:** cheaper, quicker updates. Cliffs or water found in a few chunks redo their stage only in a
+  window round those chunks (about 250 x 250 texels of the 768 x 768 grid, 9x fewer: a cliff's field
+  16 ms instead of 47 with the native maths, 0.3-0.4 s instead of 1.0-1.4 s without), to the same floats as the
+  whole grid (`tests/window_test.gd`), so they no longer wait for calm: terraces arrive about 2 s after
+  their cliffs, not up to 15 s (*Redo only round changes*, *Terraces with their cliffs*). The add-on's jobs
+  run on Zenith's job threads when it has them (*Work on Zenith's job threads*, add-on API 1.96), where the
+  render thread can't pick one up and hold the picture. Buildings kept per chunk as packed lists (*Buildings
+  kept per chunk*), and a place one written this session covers by 75% or more isn't written to disk again
+  (*Fewer kept places on disk*). Each has its setting; off is 0.1.12's way.
 - **0.1.12:** no freezes from the log. In a trailer take the picture froze for 0.1-1 s every few
   seconds, each time a field arrived. Timed step by step in the real take: the field's maths and its
   upload took a few milliseconds; the line this add-on wrote to Zenith's log for every field took the

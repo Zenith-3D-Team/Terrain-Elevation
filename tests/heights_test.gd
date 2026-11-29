@@ -48,7 +48,7 @@ func _field(seat: bool) -> Heights:
 	raise.resize(Heights.SIZE * Heights.SIZE)
 	var near := PackedFloat32Array()
 	near.resize(Heights.SIZE * Heights.SIZE)
-	j._cliffs(raise, near)
+	j._cliffs(raise, near, Heights.SIZE, j.origin, j.cliffs)
 	j.set_meta(&"raise", raise)
 	j.set_meta(&"near", near)
 	return j
@@ -150,7 +150,7 @@ func _loop_test() -> void:
 		var near := PackedFloat32Array()
 		near.resize(Heights.SIZE * Heights.SIZE)
 		var t0 := Time.get_ticks_usec()
-		j._cliffs(raise, near)
+		j._cliffs(raise, near, Heights.SIZE, j.origin, j.cliffs)
 		var ms := (Time.get_ticks_usec() - t0) / 1000.0
 		var worst := {}  # kind -> [groove, out 2 tiles, inward pieces]
 		var inward := 0
@@ -224,7 +224,7 @@ func _init() -> void:
 	graise.resize(Heights.SIZE * Heights.SIZE)
 	var gnear := PackedFloat32Array()
 	gnear.resize(Heights.SIZE * Heights.SIZE)
-	g._cliffs(graise, gnear)
+	g._cliffs(graise, gnear, Heights.SIZE, g.origin, g.cliffs)
 	print("gap profile: ", [-1.0, 0.0, 1.0, 2.0, 3.0].map(func(o): return snappedf(_sample(g, graise, Vector2(0.0, 0.5 + o)), 0.01)))
 	print("rock profile: ", [-1.0, 0.0, 1.0, 2.0, 3.0].map(func(o): return snappedf(_sample(g, graise, Vector2(-8.0, 0.5 + o)), 0.01)))
 	var in_gap := _sample(g, graise, Vector2(0.0, 1.5))
