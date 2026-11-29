@@ -1,6 +1,6 @@
 extends RefCounted
 ## Where the add-on's work runs (0.1.13, the setting `zenith_jobs`, "Work on Zenith's job threads"): with a
-## Zenith that has api.jobs (add-on API 1.96: its job pool's far lane, which the render thread never takes
+## Zenith that has api.jobs (add-on API 1.96: run, is_done, result, wait, release; its job pool's far lane, which the render thread never takes
 ## a job from), there; else, or with the setting off, on Godot's WorkerThreadPool as before 0.1.13 (where
 ## the render thread can pick up a field's 40-60 ms job and hold every draw until it ends).
 ## A job's handle remembers where it runs, so a setting changed meanwhile still finishes it there.
@@ -12,7 +12,7 @@ static func zenith_jobs(api):
 	if api == null:
 		return null
 	var j = api.get("jobs")
-	if j is Object and j.has_method("run") and j.has_method("poll") and j.has_method("wait"):
+	if j is Object and j.has_method("run") and j.has_method("is_done") and j.has_method("wait") and j.has_method("release"):
 		return j
 	return null
 
@@ -20,7 +20,10 @@ static func zenith_jobs(api):
 ## Starts `fn` on `jobs` (api.jobs, or null for Godot's pool): its handle.
 static func start(jobs, fn: Callable, urgent: bool, label: String) -> Array:
 	if jobs != null:
-		return [jobs, jobs.run(fn)]
+		var id := int(jobs.run(fn, label))
+		if id >= 0:
+			return [jobs, id]
+		# -1: Zenith refused the job; this one goes to Godot's pool
 	return [null, WorkerThreadPool.add_task(fn, urgent, label)]
 
 
@@ -29,7 +32,7 @@ static func is_done(h: Array) -> bool:
 	if h.is_empty():
 		return true
 	if h[0] != null:
-		return bool(h[0].poll(h[1]))
+		return bool(h[0].is_done(h[1]))
 	return WorkerThreadPool.is_task_completed(int(h[1]))
 
 
@@ -39,7 +42,6 @@ static func finish(h: Array) -> void:
 		return
 	if h[0] != null:
 		h[0].wait(h[1])
-		if h[0].has_method("release"):
-			h[0].release(h[1])
+		h[0].release(h[1])
 	else:
 		WorkerThreadPool.wait_for_task_completion(int(h[1]))

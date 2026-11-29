@@ -28,7 +28,7 @@ class FakeJobs:
 	var _threads := {}
 	var _next := 1
 
-	func run(fn: Callable) -> int:
+	func run(fn: Callable, _label := "") -> int:
 		var t := Thread.new()
 		t.start(fn)
 		_threads[_next] = t
@@ -36,11 +36,14 @@ class FakeJobs:
 		ran += 1
 		return _next - 1
 
-	func poll(id: int) -> bool:
+	func is_done(id: int) -> bool:
 		return not _threads[id].is_alive()
 
 	func wait(id: int) -> void:
 		_threads[id].wait_to_finish()
+
+	func result(_id: int) -> Variant:
+		return null
 
 	func release(id: int) -> void:
 		released.append(id)
@@ -50,6 +53,12 @@ class FakeJobs:
 class FakeApi:
 	extends RefCounted
 	var jobs = null
+
+
+class RefusingJobs:  # run() gives -1 as Zenith's does for an invalid Callable
+	extends RefCounted
+	func run(_fn: Callable, _label := "") -> int:
+		return -1
 
 
 class OldJobs:  # a jobs object without the calls used
@@ -79,10 +88,10 @@ func _jobs_test() -> void:
 	var api := FakeApi.new()
 	check(Jobs.zenith_jobs(api) == null, "no api.jobs: Godot's pool")
 	api.jobs = OldJobs.new()
-	check(Jobs.zenith_jobs(api) == null, "an api.jobs without poll and wait: Godot's pool")
+	check(Jobs.zenith_jobs(api) == null, "an api.jobs without is_done, wait and release: Godot's pool")
 	var fake := FakeJobs.new()
 	api.jobs = fake
-	check(Jobs.zenith_jobs(api) == fake, "api.jobs with run, poll and wait: used")
+	check(Jobs.zenith_jobs(api) == fake, "api.jobs with run, is_done, wait and release: used")
 	for jobs in [fake, null]:
 		var out := {}
 		var h := Jobs.start(jobs, _work.bind(out), false, "test")
@@ -101,6 +110,33 @@ func _jobs_test() -> void:
 	m._values["zenith_jobs"] = false
 	check(m._jobs() == null, "main: Godot's pool with it off (as before 0.1.13)")
 	m.free()
+	_real_jobs_test()
+
+
+## Zenith's real add-on jobs (its addon_jobs.gd, found through ZENITH_CLIENT_DIR = Zenith's client folder), so a name mismatch fails here.
+func _real_jobs_test() -> void:
+	var path := OS.get_environment("ZENITH_CLIENT_DIR").path_join("scripts/addons/addon_jobs.gd")
+	if not FileAccess.file_exists(path):
+		print("skip real addon_jobs.gd (not at %s)" % path)
+		return
+	var real = load(path).new()
+	var api := FakeApi.new()
+	api.jobs = real
+	check(Jobs.zenith_jobs(api) == real, "real addon_jobs.gd: used (names match)")
+	var out := {}
+	var h := Jobs.start(real, _work.bind(out), false, "test")
+	check(not h.is_empty() and h[0] == real and int(h[1]) >= 0, "real addon_jobs.gd: job started on it")
+	var spins := 0
+	while not Jobs.is_done(h) and spins < 100000:
+		spins += 1
+		OS.delay_usec(100)
+	Jobs.finish(h)
+	check(out.get("sum") == 19999900000 and real.pending() == 0, "real addon_jobs.gd: ran, finished, released")
+	var bad_out := {}
+	var bad := Jobs.start(RefusingJobs.new(), _work.bind(bad_out), false, "test")
+	check(bad[0] == null, "a refused job (-1) falls back to Godot's pool")
+	Jobs.finish(bad)
+	check(bad_out.get("sum") == 19999900000, "the refused job still ran")
 
 
 func _overlap_test() -> void:
