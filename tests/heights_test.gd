@@ -44,13 +44,10 @@ func _field(seat: bool) -> Heights:
 		var run := Vector2(-up.y, up.x)
 		for k in range(-12, 13):
 			j.cliffs.append([line + run * 4.0 * k, up])
-	var raise := PackedFloat32Array()
-	raise.resize(Heights.SIZE * Heights.SIZE)
-	var near := PackedFloat32Array()
-	near.resize(Heights.SIZE * Heights.SIZE)
-	j._cliffs(raise, near, Heights.SIZE, j.origin, j.cliffs)
-	j.set_meta(&"raise", raise)
-	j.set_meta(&"near", near)
+	var nat := j._ensure_native()
+	var rn: Array = nat.cliffs(Heights.SIZE, j.origin, Heights.STEP, j._cliff_floats(j.cliffs), j.seat, j.trace, j.cliff_height)
+	j.set_meta(&"raise", rn[0])
+	j.set_meta(&"near", rn[1])
 	return j
 
 
@@ -145,12 +142,10 @@ func _loop_test() -> void:
 		j.trace = trace
 		for c in loop:
 			j.cliffs.append([c[0], Main._high_side(c[1]), c[1]])
-		var raise := PackedFloat32Array()
-		raise.resize(Heights.SIZE * Heights.SIZE)
-		var near := PackedFloat32Array()
-		near.resize(Heights.SIZE * Heights.SIZE)
 		var t0 := Time.get_ticks_usec()
-		j._cliffs(raise, near, Heights.SIZE, j.origin, j.cliffs)
+		var rn: Array = j._ensure_native().cliffs(Heights.SIZE, j.origin, Heights.STEP, j._cliff_floats(j.cliffs), j.seat, j.trace, j.cliff_height)
+		var raise: PackedFloat32Array = rn[0]
+		var near: PackedFloat32Array = rn[1]
 		var ms := (Time.get_ticks_usec() - t0) / 1000.0
 		var worst := {}  # kind -> [groove, out 2 tiles, inward pieces]
 		var inward := 0
@@ -206,6 +201,9 @@ func _line_test() -> void:
 
 
 func _init() -> void:
+	var lib = load("res://scripts/native_library.gd")
+	if lib != null:
+		lib.ensure()
 	_line_test()
 	_loop_test()
 	_table(true, SEATED)
@@ -220,11 +218,8 @@ func _init() -> void:
 	for k in range(-12, 13):
 		if k != 0:
 			g.cliffs.append([Vector2(4.0 * k, 0.5), up])
-	var graise := PackedFloat32Array()
-	graise.resize(Heights.SIZE * Heights.SIZE)
-	var gnear := PackedFloat32Array()
-	gnear.resize(Heights.SIZE * Heights.SIZE)
-	g._cliffs(graise, gnear, Heights.SIZE, g.origin, g.cliffs)
+	var grn: Array = g._ensure_native().cliffs(Heights.SIZE, g.origin, Heights.STEP, g._cliff_floats(g.cliffs), g.seat, g.trace, g.cliff_height)
+	var graise: PackedFloat32Array = grn[0]
 	print("gap profile: ", [-1.0, 0.0, 1.0, 2.0, 3.0].map(func(o): return snappedf(_sample(g, graise, Vector2(0.0, 0.5 + o)), 0.01)))
 	print("rock profile: ", [-1.0, 0.0, 1.0, 2.0, 3.0].map(func(o): return snappedf(_sample(g, graise, Vector2(-8.0, 0.5 + o)), 0.01)))
 	var in_gap := _sample(g, graise, Vector2(0.0, 1.5))
