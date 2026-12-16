@@ -42,7 +42,6 @@ On its page of the Add-ons menu:
 | Disk space for hills | 512 MB | The most the kept hills take (about 10-20 MB a place); the oldest go first |
 | Keep places in memory | on | The last 3 places' hills, cliffs and water kept in memory (about 14 MB each), so going back redoes only what changed (off: as before 0.1.10) |
 | Hills at once on start | on | With nothing kept for the place, the hills alone show as soon as the game starts; cliffs, water and buildings follow once the ground near you is read (off: as before, the first hills wait up to a second) |
-| Fast native maths | on | Works the hills out in Zenith's C++ (`api.terrain.native()`, Zenith 0.2.3 on Windows): the same heights to the last bit, a field in tens of milliseconds instead of a second or more. Off, or on a Zenith or platform without it: this add-on's own script, as before 0.1.11 |
 | Note each field in the log | off | A line in Zenith's log for every new field (where, its cliffs, water and buildings, how long it took). Off: only a game's first. On: as before 0.1.12 |
 | Work on Zenith's job threads | on | The field's maths, the kept field's reading and the writes to disk run on Zenith's own job threads (`api.jobs`, add-on API 1.96), which the render thread never takes a job from. Off, or on an older Zenith: Godot's shared worker threads, as before 0.1.13 |
 | Redo only round changes | on | Cliffs or water found in a few chunks work out the cliffs' terraces or the water's distances again only in a window round those chunks (about a ninth of the grid for one chunk's cliffs), to the same floats as the whole grid gives. Off: the whole grid, as before 0.1.13 |
@@ -62,7 +61,7 @@ a millisecond of the main thread, and reads a chunk again when Zenith says its b
 A chunk counts as changed only when what it holds changed, whatever order Zenith lists it in, and
 only inside the field's square. When that or a setting changes, or the camera moves far, and things
 have been quiet for 0.8 s (at most 8 s, and at least 3 s after the last field),
-`scripts/heights.gd` works out a new height field on a worker thread (in Zenith's C++ when it has it: *Fast native maths*): a grid of 768 x 768 heights,
+`scripts/heights.gd` works out a new height field on a worker thread (in Zenith's C++): a grid of 768 x 768 heights,
 2 tiles apart, round the camera's focus (1,536 tiles across). The grid keeps its place until the
 camera is 256 tiles from its middle. With "Hills arrive with the chunks" (the default) a grid that
 must move doesn't wait for quiet: it starts at once as a high-priority job, centred up to 192 tiles
@@ -145,6 +144,9 @@ were are reused, and a field identical to the one shown isn't sent again. Delete
 
 ## Changes
 
+- **0.1.14:** Needs Zenith's add-on API 1.98 (Zenith 0.3.3): an older Zenith says so and leaves the add-on off.
+  The field's maths run only in Zenith's C++ library (`TerrainFieldNative`); the script copy and the
+  *Fast native maths* setting are gone.
 - **0.1.13:** cheaper, quicker updates. Cliffs or water found in a few chunks redo their stage only in a
   window round those chunks (about 250 x 250 texels of the 768 x 768 grid, 9x fewer: a cliff's field
   16 ms instead of 47 with the native maths, 0.3-0.4 s instead of 1.0-1.4 s without), to the same floats as the

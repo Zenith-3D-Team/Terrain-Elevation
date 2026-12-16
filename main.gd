@@ -104,8 +104,8 @@ const OVERLAP_SKIP := 0.75
 var api
 
 var _values := {}
-## Zenith's TerrainFieldNative (api.terrain.native(): its C++ for heights.gd's maths), or null on a
-## Zenith or platform without it ("Fast native maths").
+## Zenith's TerrainFieldNative (api.terrain.native(): its C++ for heights.gd's maths), or null with
+## `--terrain-native=off` (heights.gd then makes its own).
 var _native = null
 var _planet := ""
 var _seed := 0
@@ -235,8 +235,6 @@ func addon_start(a) -> void:
 		"note": "The last few places' hills, cliffs and water kept in memory (about 14 MB each), so going back works out only what changed. Off: as before 0.1.10."})
 	_values["quick_start"] = s.add("quick_start", "bool", true, "Hills at once on start", {"section": "Speed",
 		"note": "With no hills kept for the place, the hills alone are drawn as soon as the game starts, and cliffs, water and buildings follow once the ground near you is read. Off: as before 0.1.10 (the first hills wait up to a second for it)."})
-	_values["fast_native"] = s.add("fast_native", "bool", true, "Fast native maths", {"section": "Terrain",
-		"note": "Works the hills out in Zenith's C++ (the same heights, several times faster). Off, or on a Zenith without it: in this add-on's own script, as before 0.1.11."})
 	_values["field_notes"] = s.add("field_notes", "bool", false, "Note each field in the log", {"section": "Speed",
 		"note": "A line in Zenith's log for every new field (where, its cliffs, water and buildings, how long it took). Off: only the first, as Zenith's log can be slow to write (a log on a hard disk froze the picture for a tenth of a second to a second each time). On: as before 0.1.12."})
 	_values["zenith_jobs"] = s.add("zenith_jobs", "bool", true, "Work on Zenith's job threads", {"section": "Speed",
@@ -732,7 +730,7 @@ func _start_job(focus: Vector2, ahead: Vector2, urgent: bool) -> void:
 	j.near_cliffs = bool(_values.get("cliff_ground", true))
 	# Three channels only for a Zenith that reads them: an older one turned the image into one channel.
 	j.channels = int(api.terrain.channels()) if api.terrain.has_method("channels") else 2
-	j.native = _native if bool(_values.get("fast_native", true)) else null
+	j.native = _native
 	j.window = bool(_values.get("window_redo", true))
 	if j.origin != _origin and _layers != null and _centre != Vector2.INF:
 		# The field moves: the place it leaves written to disk and kept in memory, and the place it goes

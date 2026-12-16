@@ -116,9 +116,8 @@ var layers: Layers
 ## updates"): with everything else as the last field had it, only the pads inside them are worked
 ## out again, over the last field's output (empty: the whole field, as before).
 var patch_rects: Array = []
-## Zenith's TerrainFieldNative (api.terrain.native(), "Fast native maths"), or null: the hills, cliffs,
-## water, ground, pads and the image's floats worked out in its C++, to the same floats as the GDScript
-## here (which stays the path without it, and what the tests check against).
+## Zenith's TerrainFieldNative (api.terrain.native(); made here when not given): the hills, cliffs,
+## water, ground, pads and the image's floats worked out in its C++ (the only path since 0.1.14).
 var native = null
 ## "Redo only round changes" (0.1.13): cliffs or water that changed in only some chunks redo their stage in a
 ## window round them (`cliff_chunk_sigs` / `wet_chunk_sigs` against the layers'), to the same floats.
