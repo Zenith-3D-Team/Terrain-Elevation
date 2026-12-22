@@ -228,4 +228,4 @@ were are reused, and a field identical to the one shown isn't sent again. Delete
 
 ## Licence
 
-MIT (LICENSE). Zenith's add-on exception lets add-ons that use only its API pick their own licence.
+GPL-3.0 (LICENSE), as Zenith and its other add-ons.
